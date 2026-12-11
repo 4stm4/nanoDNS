@@ -208,3 +208,11 @@ nanodns/
 ## License
 
 [AGPL-3.0](LICENSE).
+
+### UDP and TCP
+
+nanoDNS listens on the configured address and port using both transports.
+It also forwards TCP queries and retries truncated UDP upstream replies over
+TCP. Set `upstream_file=/run/nanodhcp/eth0.dns` to use DHCP-provided IPv4
+resolvers, one per line. The configured `upstream` values are used when the
+file is missing or empty.

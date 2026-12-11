@@ -25,7 +25,7 @@ use crate::blocklist::{self, Blocklist};
 use crate::cache::Cache;
 use crate::config::{BlockResponse, Config};
 use crate::dns::{self, Query};
-use crate::forward;
+use crate::forward::{self, Transport};
 use crate::leases::{self, Lease};
 
 /// Как часто разрешено проверять mtime файлов (не чаще, чем раз в N).
@@ -193,7 +193,7 @@ impl Resolver {
     /// Разрешить запрос и вернуть сырые байты ответа клиенту.
     ///
     /// `raw` — оригинальный пакет (нужен для форвардинга без потерь).
-    pub fn resolve(&self, query: &Query, raw: &[u8]) -> Vec<u8> {
+    pub fn resolve(&self, query: &Query, raw: &[u8], transport: Transport) -> Vec<u8> {
         let name = query.question.name.clone();
         let qtype = query.question.qtype;
         let qclass = query.question.qclass;
@@ -206,7 +206,7 @@ impl Resolver {
                 println!("resolve: captive {} -> {}", name, self.config.captive_ip);
                 return dns::build_a_response(query, self.config.captive_ip, 60, true);
             }
-            return self.forward_or_servfail(query, raw);
+            return self.forward_or_servfail(query, raw, transport);
         }
 
         // 2-4. локальные A-записи (authoritative). Локальные имена приоритетнее
@@ -251,22 +251,37 @@ impl Resolver {
         }
 
         // 6-7. форвард на upstream, иначе SERVFAIL.
-        self.forward_or_servfail(query, raw)
+        self.forward_or_servfail(query, raw, transport)
     }
 
     /// Переслать запрос наружу; при успехе кэшировать, при неудаче — SERVFAIL.
     ///
     /// Сетевой форвард выполняется без удержания блокировок; кэш лочим только
     /// на короткую вставку результата.
-    fn forward_or_servfail(&self, query: &Query, raw: &[u8]) -> Vec<u8> {
-        match forward::forward(raw, &self.config.upstream) {
+    fn forward_or_servfail(&self, query: &Query, raw: &[u8], transport: Transport) -> Vec<u8> {
+        let dynamic = self
+            .config
+            .upstream_file
+            .as_deref()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .map(|text| {
+                text.lines()
+                    .filter_map(|line| line.trim().parse::<std::net::SocketAddr>().ok())
+                    .map(|address| address.to_string())
+                    .collect::<Vec<_>>()
+            })
+            .filter(|servers| !servers.is_empty());
+        let upstreams = dynamic.as_deref().unwrap_or(&self.config.upstream);
+        match forward::forward(raw, upstreams, transport) {
             Ok(resp) => {
-                self.cache.lock().unwrap().put(
-                    &query.question.name,
-                    query.question.qtype,
-                    query.question.qclass,
-                    resp.clone(),
-                );
+                if resp[2] & 2 == 0 {
+                    self.cache.lock().unwrap().put(
+                        &query.question.name,
+                        query.question.qtype,
+                        query.question.qclass,
+                        resp.clone(),
+                    );
+                }
                 resp
             }
             Err(e) => {
@@ -346,7 +361,7 @@ mod tests {
     #[test]
     fn resolve_router() {
         let r = Resolver::new(base_config());
-        let resp = r.resolve(&query("router.lan", TYPE_A), &[]);
+        let resp = r.resolve(&query("router.lan", TYPE_A), &[], Transport::Udp);
         assert_eq!(answer_ip(&resp), Ipv4Addr::new(192, 168, 4, 1));
         // Локальный ответ — authoritative.
         let flags = u16::from_be_bytes([resp[2], resp[3]]);
@@ -356,7 +371,7 @@ mod tests {
     #[test]
     fn resolve_static_record() {
         let r = Resolver::new(base_config());
-        let resp = r.resolve(&query("admin.lan", TYPE_A), &[]);
+        let resp = r.resolve(&query("admin.lan", TYPE_A), &[], Transport::Udp);
         assert_eq!(answer_ip(&resp), Ipv4Addr::new(192, 168, 4, 5));
     }
 
@@ -364,7 +379,7 @@ mod tests {
     fn resolve_lease_hostname() {
         let r = Resolver::new(base_config());
         insert_lease(&r, "phone", Ipv4Addr::new(192, 168, 4, 23), 0);
-        let resp = r.resolve(&query("phone.lan", TYPE_A), &[]);
+        let resp = r.resolve(&query("phone.lan", TYPE_A), &[], Transport::Udp);
         assert_eq!(answer_ip(&resp), Ipv4Addr::new(192, 168, 4, 23));
     }
 
@@ -373,14 +388,14 @@ mod tests {
         let r = Resolver::new(base_config());
         // expires_at = 1 (в прошлом) — аренда не должна резолвиться.
         insert_lease(&r, "ghostphone", Ipv4Addr::new(192, 168, 4, 99), 1);
-        let resp = r.resolve(&query("ghostphone.lan", TYPE_A), &[]);
+        let resp = r.resolve(&query("ghostphone.lan", TYPE_A), &[], Transport::Udp);
         assert_eq!(rcode(&resp), dns::RCODE_NXDOMAIN);
     }
 
     #[test]
     fn unknown_local_zone_is_nxdomain() {
         let r = Resolver::new(base_config());
-        let resp = r.resolve(&query("ghost.lan", TYPE_A), &[]);
+        let resp = r.resolve(&query("ghost.lan", TYPE_A), &[], Transport::Udp);
         assert_eq!(rcode(&resp), dns::RCODE_NXDOMAIN);
     }
 
@@ -388,7 +403,7 @@ mod tests {
     fn blocked_domain_returns_sinkhole_ip() {
         let r = Resolver::new(base_config()); // block_response по умолчанию = 0.0.0.0
         set_blocklist(&r, "ads.doubleclick.net\n");
-        let resp = r.resolve(&query("ads.doubleclick.net", TYPE_A), &[]);
+        let resp = r.resolve(&query("ads.doubleclick.net", TYPE_A), &[], Transport::Udp);
         assert_eq!(answer_ip(&resp), Ipv4Addr::UNSPECIFIED);
     }
 
@@ -398,7 +413,7 @@ mod tests {
         cfg.block_response = crate::config::BlockResponse::NxDomain;
         let r = Resolver::new(cfg);
         set_blocklist(&r, "*.adserver.com\n");
-        let resp = r.resolve(&query("track.adserver.com", TYPE_A), &[]);
+        let resp = r.resolve(&query("track.adserver.com", TYPE_A), &[], Transport::Udp);
         assert_eq!(rcode(&resp), dns::RCODE_NXDOMAIN);
     }
 
@@ -407,7 +422,7 @@ mod tests {
         let r = Resolver::new(base_config());
         // admin.lan есть в static records и одновременно в блок-листе.
         set_blocklist(&r, "admin.lan\n");
-        let resp = r.resolve(&query("admin.lan", TYPE_A), &[]);
+        let resp = r.resolve(&query("admin.lan", TYPE_A), &[], Transport::Udp);
         assert_eq!(answer_ip(&resp), Ipv4Addr::new(192, 168, 4, 5));
     }
 
@@ -418,7 +433,7 @@ mod tests {
         cfg.captive_ip = Ipv4Addr::new(10, 0, 0, 1);
         let r = Resolver::new(cfg);
         // Даже для произвольного внешнего домена в captive — captive_ip.
-        let resp = r.resolve(&query("example.com", TYPE_A), &[]);
+        let resp = r.resolve(&query("example.com", TYPE_A), &[], Transport::Udp);
         assert_eq!(answer_ip(&resp), Ipv4Addr::new(10, 0, 0, 1));
     }
 }

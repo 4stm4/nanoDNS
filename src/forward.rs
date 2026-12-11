@@ -1,51 +1,80 @@
-//! Форвардинг DNS-запросов на upstream-серверы по UDP.
-//!
-//! Оригинальный пакет отправляется на upstream как есть, ответ ждём с таймаутом.
-//! Серверы перебираются по очереди; если ни один не ответил — ошибка.
-
-use std::net::UdpSocket;
+//! Forward DNS queries to the configured resolvers with bounded I/O.
+use std::io;
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::time::Duration;
 
-/// Таймаут ожидания ответа от одного upstream.
+use crate::dns;
+
 const UPSTREAM_TIMEOUT: Duration = Duration::from_millis(1200);
 
-/// Переслать `packet` на upstream-серверы по очереди и вернуть первый ответ.
-///
-/// `upstreams` — список адресов вида "1.1.1.1:53". Возвращает сырые байты ответа.
-pub fn forward(packet: &[u8], upstreams: &[String]) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-    if upstreams.is_empty() {
-        return Err("не задано ни одного upstream".into());
-    }
+#[derive(Clone, Copy)]
+pub enum Transport {
+    Udp,
+    Tcp,
+}
 
-    let mut last_err: Option<String> = None;
-
-    for addr in upstreams {
-        match query_one(packet, addr) {
-            Ok(resp) => return Ok(resp),
-            Err(e) => {
-                eprintln!("forward: upstream {} не ответил: {}", addr, e);
-                last_err = Some(e.to_string());
+pub fn forward(packet: &[u8], upstreams: &[String], transport: Transport) -> io::Result<Vec<u8>> {
+    let mut last = io::Error::new(io::ErrorKind::NotFound, "no DNS upstream configured");
+    for upstream in upstreams {
+        let addresses = match upstream.to_socket_addrs() {
+            Ok(addresses) => addresses,
+            Err(error) => {
+                last = error;
+                continue;
+            }
+        };
+        for address in addresses {
+            let attempt = || -> io::Result<Vec<u8>> {
+                let response = match transport {
+                    Transport::Udp => {
+                        let reply = udp(packet, address)?;
+                        if reply.get(2).is_some_and(|flags| flags & 2 != 0) {
+                            tcp(packet, address).unwrap_or(reply)
+                        } else {
+                            reply
+                        }
+                    }
+                    Transport::Tcp => tcp(packet, address)?,
+                };
+                let header = dns::parse_header(&response).map_err(io::Error::other)?;
+                if header.is_query() || response.get(..2) != packet.get(..2) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "unmatched DNS reply",
+                    ));
+                }
+                Ok(response)
+            };
+            match attempt() {
+                Ok(response) => return Ok(response),
+                Err(error) => last = error,
             }
         }
     }
-
-    Err(format!(
-        "все upstream недоступны (последняя ошибка: {})",
-        last_err.unwrap_or_else(|| "нет".to_string())
-    )
-    .into())
+    Err(last)
 }
 
-/// Отправить пакет на один upstream и дождаться ответа с таймаутом.
-fn query_one(packet: &[u8], addr: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-    // Эфемерный сокет на каждый запрос — просто и потокобезопасно.
-    let sock = UdpSocket::bind("0.0.0.0:0")?;
-    sock.set_read_timeout(Some(UPSTREAM_TIMEOUT))?;
-    sock.set_write_timeout(Some(UPSTREAM_TIMEOUT))?;
-    sock.connect(addr)?;
-    sock.send(packet)?;
+fn udp(packet: &[u8], address: SocketAddr) -> io::Result<Vec<u8>> {
+    let wildcard = if address.is_ipv4() {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
+    };
+    let socket = UdpSocket::bind(wildcard)?;
+    socket.set_read_timeout(Some(UPSTREAM_TIMEOUT))?;
+    socket.set_write_timeout(Some(UPSTREAM_TIMEOUT))?;
+    socket.connect(address)?;
+    socket.send(packet)?;
+    let mut response = vec![0; 65535];
+    let length = socket.recv(&mut response)?;
+    response.truncate(length);
+    Ok(response)
+}
 
-    let mut buf = [0u8; 4096];
-    let n = sock.recv(&mut buf)?;
-    Ok(buf[..n].to_vec())
+fn tcp(packet: &[u8], address: SocketAddr) -> io::Result<Vec<u8>> {
+    let mut stream = TcpStream::connect_timeout(&address, UPSTREAM_TIMEOUT)?;
+    stream.set_read_timeout(Some(UPSTREAM_TIMEOUT))?;
+    stream.set_write_timeout(Some(UPSTREAM_TIMEOUT))?;
+    dns::write_tcp_frame(&mut stream, packet)?;
+    dns::read_tcp_frame(&mut stream)
 }

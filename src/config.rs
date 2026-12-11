@@ -30,6 +30,7 @@ pub struct Config {
     pub router_name: String,
     pub router_ip: Ipv4Addr,
     pub upstream: Vec<String>,
+    pub upstream_file: Option<String>,
     pub lease_file: Option<String>,
     pub cache: bool,
     pub cache_max_entries: usize,
@@ -51,6 +52,7 @@ impl Default for Config {
             router_name: "router".to_string(),
             router_ip: Ipv4Addr::new(192, 168, 4, 1),
             upstream: vec!["1.1.1.1:53".to_string()],
+            upstream_file: None,
             lease_file: None,
             cache: false,
             cache_max_entries: 1024,
@@ -136,6 +138,7 @@ impl Config {
         if let Some(v) = simple.get("router_ip") {
             cfg.router_ip = v.parse()?;
         }
+        cfg.upstream_file = simple.get("upstream_file").cloned();
         if let Some(v) = simple.get("lease_file") {
             cfg.lease_file = Some(v.clone());
         }

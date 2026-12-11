@@ -363,3 +363,25 @@ mod tests {
         assert_eq!(flags & 0x0400, 0x0400); // AA=1
     }
 }
+
+/// Read exactly one RFC 1035 length-prefixed DNS message.
+pub fn read_tcp_frame(reader: &mut impl std::io::Read) -> std::io::Result<Vec<u8>> {
+    let mut prefix = [0; 2];
+    reader.read_exact(&mut prefix)?;
+    let length = u16::from_be_bytes(prefix) as usize;
+    if length < 12 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "short DNS frame",
+        ));
+    }
+    let mut message = vec![0; length];
+    reader.read_exact(&mut message)?;
+    Ok(message)
+}
+
+pub fn write_tcp_frame(writer: &mut impl std::io::Write, message: &[u8]) -> std::io::Result<()> {
+    let length = u16::try_from(message.len()).map_err(std::io::Error::other)?;
+    writer.write_all(&length.to_be_bytes())?;
+    writer.write_all(message)
+}

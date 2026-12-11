@@ -38,3 +38,6 @@ captive_ip=192.168.4.1
 # Статические записи: record=<имя>,<тип>,<значение>,<ttl>
 record=admin.lan,A,192.168.4.1,60
 record=router.lan,A,192.168.4.1,60
+
+# Optional DHCP-provided upstream IPs (one per line)
+# upstream_file=/run/nanodhcp/eth0.dns
