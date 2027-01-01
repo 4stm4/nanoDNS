@@ -35,10 +35,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   logging ignores broken-pipe/write errors; `--config=<path>` and trailing CLI
   flags are handled cleanly.
 - CI now runs `cargo clippy --all-targets -- -D warnings`.
-- Startup now exits non-zero on invalid config values or an explicitly passed
-  missing `--config`, using defaults only when the default config file is absent.
-- `README.md` updated to clarify config error handling, blocklist format, and
-  resolution order (with `UDP and TCP` moved above `License`).
+- Startup now exits non-zero on invalid config values, malformed lines missing
+  `=`, invalid `listen`/domain/record names, invalid or missing `--config`
+  values, or unknown CLI flags; uses defaults only when the default config file
+  is absent; and reports built-in defaults and `cache_ttl=0s` accurately.
+- Per-query resolution logs are now opt-in via `log_queries=true` (default
+  `false`) to avoid stdout contention on small routers.
+- `README.md` updated to clarify config error handling, blocklist format,
+  resolution order (with `UDP and TCP` moved above `License`), `log_queries`,
+  and cache behavior; removed the stale hardcoded coverage badge.
 
 ### Fixed
 - Fixed off-by-one in max DNS name length validation (now accounts for the root
@@ -62,7 +67,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Avoid evicting unrelated cache entries when updating an existing key at
   capacity, sweep expired entries only when full, and guard cache `ttl` against
   zero and `Instant` overflow.
-- Avoid blocking system DNS lookups for numeric `upstream` entries.
+- Avoid blocking system DNS lookups for numeric `upstream` entries, reject
+  port `0` in `upstream_file`, validate `host:port` hostnames strictly, and
+  cache resolved hostname upstream addresses for 60 seconds.
+- Prevent cache poisoning across `RD`, `CD`, and EDNS0 `DO` flags and skip
+  caching referrals (`RA=0`, `AA=0`, `ANCOUNT=0`) or responses larger than
+  4096 bytes; rewrite `RD` alongside transaction ID on cache hits.
+- Return `None` from `response_rcode` on malformed Additional/OPT sections
+  (including non-root owner or duplicate OPT records), echo EDNS0 OPT on
+  locally synthesized responses, and preserve extended RCODE when truncating
+  UDP responses.
+- Serve local, blocked, and cached UDP queries inline so slow or unreachable
+  upstreams cannot exhaust `max_inflight` and starve them; apply a single
+  deadline across upstream TCP connect/write/read and fail over to the next
+  upstream on `SERVFAIL` or `TC=1` with failed TCP fallback.
+- Detect hot-reload changes via `(mtime, size)`, fix the removal log message
+  when `clear_on_not_found` runs after `read_file_with_stat` fails with
+  `NotFound`, and cap expiring DHCP lease TTLs to the remaining lifetime.
 
 ## [0.4.0]
 

@@ -36,6 +36,7 @@ pub struct Config {
     pub cache_max_entries: usize,
     pub cache_ttl: u64,
     pub max_inflight: usize,
+    pub log_queries: bool,
     pub captive: bool,
     pub captive_ip: Ipv4Addr,
     pub records: Vec<StaticRecord>,
@@ -58,6 +59,7 @@ impl Default for Config {
             cache_max_entries: 1024,
             cache_ttl: 60,
             max_inflight: 64,
+            log_queries: false,
             captive: false,
             captive_ip: Ipv4Addr::new(192, 168, 4, 1),
             records: Vec::new(),
@@ -99,12 +101,7 @@ impl Config {
                 continue;
             }
             let Some((key, value)) = line.split_once('=') else {
-                log_err!(
-                    "config: line {}: missing '=', skipping: {}",
-                    lineno + 1,
-                    line
-                );
-                continue;
+                return Err(format!("line {}: missing '=': {}", lineno + 1, line).into());
             };
             let key = key.trim();
             let value = value.trim();
@@ -162,19 +159,20 @@ impl Config {
         }
 
         if let Some(v) = simple.get("listen") {
+            validate_listen(v).map_err(|e| format!("invalid listen value '{v}': {e}"))?;
             cfg.listen = v.clone();
         }
         if let Some(v) = simple.get("domain") {
             let domain = normalize_name(v);
-            if domain.is_empty() {
-                return Err("domain must not be empty".into());
+            if !crate::dns::is_valid_domain_name(&domain) {
+                return Err(format!("invalid domain '{domain}'").into());
             }
             cfg.domain = domain;
         }
         if let Some(v) = simple.get("router_name") {
             let router_name = normalize_name(v);
-            if router_name.is_empty() {
-                return Err("router_name must not be empty".into());
+            if !crate::dns::is_valid_domain_name(&router_name) {
+                return Err(format!("invalid router_name '{router_name}'").into());
             }
             cfg.router_name = router_name;
         }
@@ -207,6 +205,10 @@ impl Config {
             }
             cfg.max_inflight = max_inflight;
         }
+        if let Some(v) = simple.get("log_queries") {
+            cfg.log_queries =
+                parse_bool(v).map_err(|e| format!("invalid log_queries value '{v}': {e}"))?;
+        }
         cfg.block_file = non_empty(simple.get("block_file"));
         if let Some(v) = simple.get("block_response") {
             cfg.block_response = if v.eq_ignore_ascii_case("nxdomain") {
@@ -237,26 +239,52 @@ fn non_empty(value: Option<&String>) -> Option<String> {
 /// Maximum allowed cache TTL (1 year) to avoid `Instant` overflow.
 const MAX_CACHE_TTL_SECS: u64 = 86_400 * 365;
 
-/// Validate and normalize an upstream (`ip:port`, bare `ip` -> port 53, or `host:port`).
-/// Returns `(normalized, uses_hostname)`.
-fn normalize_upstream(value: &str) -> Result<(String, bool), &'static str> {
+/// Validate and normalize a numeric upstream (`ip:port` with port > 0, or bare `ip` -> port 53).
+///
+/// Returns `Ok(None)` when `value` is neither a `SocketAddr` nor an `IpAddr`.
+pub fn parse_numeric_upstream(value: &str) -> Result<Option<String>, &'static str> {
     if let Ok(addr) = value.parse::<SocketAddr>() {
         if addr.port() == 0 {
             return Err("port must be greater than 0");
         }
-        return Ok((addr.to_string(), false));
+        return Ok(Some(addr.to_string()));
     }
     if let Ok(ip) = value.parse::<IpAddr>() {
-        return Ok((SocketAddr::new(ip, 53).to_string(), false));
+        return Ok(Some(SocketAddr::new(ip, 53).to_string()));
+    }
+    Ok(None)
+}
+
+/// Validate a listen address (`ip:port` or `host:port`; port 0 allowed for ephemeral binding).
+fn validate_listen(value: &str) -> Result<(), &'static str> {
+    if value.parse::<SocketAddr>().is_ok() {
+        return Ok(());
     }
     if let Some((host, port)) = value.rsplit_once(':')
-        && !host.is_empty()
+        && port.parse::<u16>().is_ok()
+        && crate::dns::is_valid_domain_name(&normalize_name(host))
+    {
+        return Ok(());
+    }
+    Err("expected ip:port or host:port")
+}
+
+/// Validate and normalize an upstream (`ip:port`, bare `ip` -> port 53, or `host:port`).
+/// Returns `(normalized, uses_hostname)`.
+fn normalize_upstream(value: &str) -> Result<(String, bool), &'static str> {
+    if let Some(addr) = parse_numeric_upstream(value)? {
+        return Ok((addr, false));
+    }
+    if let Some((host, port)) = value.rsplit_once(':')
         && let Ok(port_num) = port.parse::<u16>()
     {
         if port_num == 0 {
             return Err("port must be greater than 0");
         }
-        return Ok((value.to_string(), true));
+        let norm_host = normalize_name(host);
+        if crate::dns::is_valid_domain_name(&norm_host) {
+            return Ok((format!("{norm_host}:{port_num}"), true));
+        }
     }
     Err("expected ip, ip:port, or host:port")
 }
@@ -277,8 +305,8 @@ fn parse_record(value: &str) -> Result<StaticRecord, Box<dyn std::error::Error>>
         return Err("expected format name,A,ip,ttl".into());
     }
     let name = normalize_name(parts[0]);
-    if name.is_empty() {
-        return Err("record name must not be empty".into());
+    if !crate::dns::is_valid_domain_name(&name) {
+        return Err("invalid record name".into());
     }
     if !parts[1].eq_ignore_ascii_case("A") {
         return Err("only record type A is supported".into());
@@ -433,7 +461,31 @@ record=router.lan,A,192.168.4.1,60
         assert!(Config::parse("max_inflight=0\n").is_err());
         assert!(Config::parse("upstream=1.1.1.1:0\n").is_err());
         assert!(Config::parse("upstream=dns.example:0\n").is_err());
+        assert!(Config::parse("upstream=bad host:53\n").is_err());
+        assert!(Config::parse("listen=\n").is_err());
+        assert!(Config::parse("listen=0.0.0.0\n").is_err());
+        assert!(Config::parse("listen=bad host:5353\n").is_err());
+        assert!(Config::parse("domain=a..b\n").is_err());
+        assert!(Config::parse("router_name=bad host\n").is_err());
+        assert!(Config::parse("cache true\n").is_err());
         assert!(Config::parse(&format!("cache_ttl={}\n", MAX_CACHE_TTL_SECS + 1)).is_err());
         assert_eq!(Config::parse("cache_ttl=86400\n").unwrap().cache_ttl, 86400);
+        assert!(Config::parse("log_queries=true\n").unwrap().log_queries);
+        assert!(Config::parse("log_queries=maybe\n").is_err());
+    }
+
+    #[test]
+    fn parse_numeric_upstream_rejects_port_zero() {
+        assert_eq!(
+            parse_numeric_upstream("1.1.1.1").unwrap(),
+            Some("1.1.1.1:53".to_string())
+        );
+        assert_eq!(
+            parse_numeric_upstream("[::1]:5353").unwrap(),
+            Some("[::1]:5353".to_string())
+        );
+        assert!(parse_numeric_upstream("1.1.1.1:0").is_err());
+        assert!(parse_numeric_upstream("[::1]:0").is_err());
+        assert_eq!(parse_numeric_upstream("dns.example:53").unwrap(), None);
     }
 }

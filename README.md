@@ -1,7 +1,6 @@
 # nanoDNS
 
 [![CI](https://github.com/4stm4/nanoDNS/actions/workflows/ci.yml/badge.svg)](https://github.com/4stm4/nanoDNS/actions/workflows/ci.yml)
-[![coverage](https://img.shields.io/badge/coverage-79.07%25-yellowgreen)](https://github.com/4stm4/nanoDNS)
 [![version](https://img.shields.io/badge/version-0.4.0-blue)](https://github.com/4stm4/nanoDNS/releases)
 [![license](https://img.shields.io/badge/license-AGPL--3.0-blue)](LICENSE)
 [![dependencies](https://img.shields.io/badge/dependencies-std%20only-success)](Cargo.toml)
@@ -61,8 +60,9 @@ cargo run -- --config ./config.example
 If `--config` is not passed, `/etc/nanodns/config` is used.
 If that default file is missing, built-in defaults apply (listen `0.0.0.0:5353`,
 zone `lan`, router `router`/`192.168.4.1`, upstream `1.1.1.1:53`).
-An explicitly passed missing `--config` file, read error, or invalid config
-value exits with a non-zero status.
+An explicitly passed missing `--config` file, read error, invalid config
+value, missing `--config` value, or unknown CLI flag exits with a non-zero
+status.
 
 > Development uses port **5353** because port 53 requires root.
 > Note that on systems running mDNS (`avahi-daemon`), port 5353 may already be
@@ -104,7 +104,8 @@ lines are ignored. See [`config.example`](config.example).
 | `cache`       | `true`/`false` — enable the response cache                        |
 | `cache_max_entries` | max number of cached entries (default 1024)                 |
 | `cache_ttl`   | cache entry TTL in seconds (default 60)                           |
-| `max_inflight`| max concurrent requests / worker threads per transport (default 64) |
+| `max_inflight`| max concurrent upstream UDP workers / TCP connections (default 64) |
+| `log_queries` | `true`/`false` — log each resolved query to stdout (default `false`) |
 | `block_file`  | path to a domain blocklist (ad/tracking blocking)                 |
 | `block_response` | answer for blocked domains: an IP (default `0.0.0.0`) or `NXDOMAIN` |
 | `captive`     | `true`/`false` — captive mode                                     |
@@ -127,10 +128,11 @@ phone.lan  -> 192.168.4.23
 laptop.lan -> 192.168.4.42
 ```
 
-The lease file is **hot-reloaded** when its mtime changes (checked at most once
-every 2 seconds), so clients that join after startup are picked up without a
-restart. `expiry` is a unix timestamp; expired leases are not resolved
-(`expiry == 0` means it never expires).
+The lease file is **hot-reloaded** when its mtime or size changes (checked at
+most once every 2 seconds), so clients that join after startup are picked up
+without a restart. `expiry` is a unix timestamp; expired leases are not resolved
+(`expiry == 0` means it never expires). Response TTL for expiring leases is
+capped to the remaining lifetime (up to 60s).
 
 If the lease file is missing or a line is malformed, the server does not crash —
 it simply skips it.
@@ -151,8 +153,9 @@ Blocked names are answered with `block_response` (a sinkhole IP such as `0.0.0.0
 or `NXDOMAIN`) and are never forwarded or cached. Local records always win over
 the blocklist, so you cannot accidentally block your own services.
 
-The block file is **hot-reloaded** when its mtime changes (checked at most once
-every 2 seconds), so an external updater can refresh the list without a restart.
+The block file is **hot-reloaded** when its mtime or size changes (checked at
+most once every 2 seconds), so an external updater can refresh the list without
+a restart.
 Large lists (~150k domains) are kept in a hash set for O(1) lookups. Note that
 only one bare domain or `*.domain` wildcard per line is parsed; lists in
 hosts-file (`0.0.0.0 domain`) or AdGuard (`||domain^`) syntax must be converted
@@ -187,8 +190,10 @@ instead of returning NOTIMP).
 - no DNSSEC;
 - no DoH/DoT;
 - no local IPv6/AAAA (non-local AAAA is forwarded upstream);
-- the cache is simple (no LRU): bounded by `cache_max_entries`, evicting
-  arbitrary entries when full, with a fixed `cache_ttl`;
+- the cache is simple (no LRU): bounded by `cache_max_entries` (evicting
+  arbitrary entries when full), with a fixed `cache_ttl` and a 4096-byte cap per
+  cached response; queries with `RD=0` or `CD=1` bypass the cache, and the
+  EDNS0 `DO` bit is part of the cache key;
 - the config is `key=value`, not TOML/JSON.
 
 See [CHANGELOG.md](CHANGELOG.md) for the full version history.

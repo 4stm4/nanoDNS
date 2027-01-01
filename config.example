@@ -26,6 +26,9 @@ cache_ttl=60
 # Max concurrent requests (worker threads) per transport
 max_inflight=64
 
+# Log each resolved query to stdout (true/false)
+#log_queries=false
+
 # Domain blocking (ad/tracking). block_file is the path to a domain list.
 # block_response is either a sinkhole IP (e.g. 0.0.0.0) or NXDOMAIN.
 #block_file=/etc/nanodns/blocklist

@@ -46,49 +46,65 @@ pub fn run(config: Config) -> Result<(), Box<dyn std::error::Error>> {
                 continue;
             }
         };
-        if inflight.load(Ordering::Relaxed) >= max_inflight {
-            reply_overloaded(&udp, &buffer[..length], peer);
+        let bytes = &buffer[..length];
+        let Ok(header) = dns::parse_header(bytes) else {
+            continue;
+        };
+        if !header.is_query() || header.opcode() != 0 {
             continue;
         }
-        let request = buffer[..length].to_vec();
+        if header.qdcount != 1 {
+            let response = dns::build_header_error_response(&header, dns::RCODE_FORMERR);
+            send_udp(&udp, &response, peer);
+            continue;
+        }
+        let Ok(query) = dns::parse_query(bytes) else {
+            continue;
+        };
+        // Answer local, blocked, and cached queries inline so slow upstreams cannot starve them.
+        if let Some(response) = resolver.resolve_local_or_cached(&query, bytes) {
+            let response = truncate_udp_if_needed(&query, bytes, response);
+            send_udp(&udp, &response, peer);
+            continue;
+        }
+        if inflight.load(Ordering::Relaxed) >= max_inflight {
+            reply_overloaded(&udp, &query, bytes, peer);
+            continue;
+        }
+        let request = bytes.to_vec();
         inflight.fetch_add(1, Ordering::Relaxed);
         let guard = InflightGuard(Arc::clone(&inflight));
         let (worker_resolver, worker_udp) = (Arc::clone(&resolver), Arc::clone(&udp));
         if let Err(error) = thread::Builder::new().spawn(move || {
             let _guard = guard;
-            reply_udp(&worker_resolver, &worker_udp, &request, peer);
+            let response = worker_resolver.forward_or_servfail(&query, &request, Transport::Udp);
+            let response = truncate_udp_if_needed(&query, &request, response);
+            send_udp(&worker_udp, &response, peer);
         }) {
             log_err!("DNS UDP spawn: {error}");
-            reply_overloaded(&udp, &buffer[..length], peer);
+            let Ok(query) = dns::parse_query(bytes) else {
+                continue;
+            };
+            reply_overloaded(&udp, &query, bytes, peer);
         }
     }
 }
 
-fn reply_overloaded(socket: &UdpSocket, request: &[u8], peer: std::net::SocketAddr) {
-    let Ok(header) = dns::parse_header(request) else {
-        return;
-    };
-    if !header.is_query() || header.opcode() != 0 {
-        return;
-    }
-    let response = if header.qdcount != 1 {
-        dns::build_header_error_response(&header, dns::RCODE_FORMERR)
-    } else if let Ok(query) = dns::parse_query(request) {
-        dns::build_error_response(&query, dns::RCODE_SERVFAIL, false)
-    } else {
-        return;
-    };
-    if let Err(error) = socket.send_to(&response, peer) {
+fn send_udp(socket: &UdpSocket, response: &[u8], peer: std::net::SocketAddr) {
+    if let Err(error) = socket.send_to(response, peer) {
         log_err!("DNS UDP send {peer}: {error}");
     }
 }
 
-fn reply_udp(resolver: &Resolver, socket: &UdpSocket, request: &[u8], peer: std::net::SocketAddr) {
-    if let Some(response) = reply(resolver, request, Transport::Udp)
-        && let Err(error) = socket.send_to(&response, peer)
-    {
-        log_err!("DNS UDP send {peer}: {error}");
-    }
+fn reply_overloaded(
+    socket: &UdpSocket,
+    query: &dns::Query,
+    request: &[u8],
+    peer: std::net::SocketAddr,
+) {
+    let mut response = dns::build_error_response(query, dns::RCODE_SERVFAIL, false);
+    dns::maybe_append_edns_opt(request, &mut response);
+    send_udp(socket, &response, peer);
 }
 
 fn accept_tcp(listener: TcpListener, resolver: Arc<Resolver>, limit: usize) {
@@ -141,10 +157,15 @@ fn truncate_udp_if_needed(query: &dns::Query, query_bytes: &[u8], response: Vec<
     let limit = dns::udp_response_limit(query_bytes);
     if response.len() > limit {
         // Clients can retry over TCP. Do not cut a resource record in the middle.
-        let rcode = response.get(3).map_or(dns::RCODE_NOERROR, |b| b & 0x0F);
+        let full_rcode = dns::response_rcode(&response).unwrap_or(u16::from(dns::RCODE_NOERROR));
+        let low_rcode = (full_rcode & 0x0F) as u8;
+        let ext_rcode = (full_rcode >> 4) as u8;
         let authoritative = response.get(2).is_some_and(|b| b & 0x04 != 0);
-        let mut truncated = dns::build_error_response(query, rcode, authoritative);
+        let mut truncated = dns::build_error_response(query, low_rcode, authoritative);
         truncated[2] |= 2;
+        if ext_rcode != 0 || dns::has_edns(query_bytes) {
+            dns::append_edns_opt(&mut truncated, dns::MAX_UDP_EDNS as u16, ext_rcode);
+        }
         return truncated;
     }
     response
@@ -222,6 +243,21 @@ mod tests {
         edns_query.extend_from_slice(&0u16.to_be_bytes());
         let untouched = truncate_udp_if_needed(&query, &edns_query, large.clone());
         assert_eq!(untouched.len(), 600);
+
+        // Extended RCODE is preserved when truncating a response > limit.
+        let mut ext_large = raw_query.to_vec();
+        ext_large[2] = 0x84; // QR=1, AA=1
+        ext_large[3] = 0x80; // RA=1, low RCODE=0
+        ext_large[10..12].copy_from_slice(&1u16.to_be_bytes());
+        ext_large.push(0); // root owner
+        ext_large.extend_from_slice(&41u16.to_be_bytes());
+        ext_large.extend_from_slice(&1232u16.to_be_bytes());
+        ext_large.extend_from_slice(&[1, 0, 0, 0]); // ext RCODE=1 (BADVERS=16)
+        ext_large.extend_from_slice(&520u16.to_be_bytes());
+        ext_large.extend(std::iter::repeat_n(0u8, 520));
+        let truncated_ext = truncate_udp_if_needed(&query, &raw_query, ext_large);
+        assert_eq!(truncated_ext[2] & 0x02, 0x02);
+        assert_eq!(dns::response_rcode(&truncated_ext), Some(16));
     }
 
     #[test]

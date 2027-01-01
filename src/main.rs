@@ -52,11 +52,30 @@ use config::{BlockResponse, Config};
 /// Default config file path.
 const DEFAULT_CONFIG_PATH: &str = "/etc/nanodns/config";
 
-fn main() {
-    let (config_path, explicit_config) = parse_args(std::env::args().skip(1));
+enum CliAction {
+    Help,
+    Run { config_path: String, explicit: bool },
+}
 
-    let config = match load_config(&config_path, explicit_config) {
-        Ok(cfg) => cfg,
+fn main() {
+    let (config_path, explicit_config) = match parse_args(std::env::args().skip(1)) {
+        Ok(CliAction::Help) => {
+            log_info!("Usage: nanodns [--config <path>]");
+            std::process::exit(0);
+        }
+        Ok(CliAction::Run {
+            config_path,
+            explicit,
+        }) => (config_path, explicit),
+        Err(e) => {
+            log_err!("nanodns: {e}");
+            log_err!("Usage: nanodns [--config <path>]");
+            std::process::exit(1);
+        }
+    };
+
+    let (config, loaded_from_file) = match load_config(&config_path, explicit_config) {
+        Ok(res) => res,
         Err(e) => {
             log_err!("nanodns: failed to load config {}: {}", config_path, e);
             std::process::exit(1);
@@ -65,22 +84,34 @@ fn main() {
 
     // Startup summary (the bound address and port are logged by server::run).
     log_info!("nanodns: starting");
-    log_info!("nanodns: config: {}", config_path);
+    if loaded_from_file {
+        log_info!("nanodns: config: {}", config_path);
+    } else {
+        log_info!(
+            "nanodns: config: built-in defaults ({} not found)",
+            config_path
+        );
+    }
     log_info!("nanodns: local zone: {}", config.domain);
     log_info!("nanodns: upstream: {}", config.upstream.join(", "));
     if let Some(path) = &config.upstream_file {
         log_info!("nanodns: upstream_file: {}", path);
     }
-    if config.cache {
+    if config.cache && config.cache_ttl > 0 {
         log_info!(
             "nanodns: cache: on (max_entries={}, ttl={}s)",
             config.cache_max_entries,
             config.cache_ttl
         );
+    } else if config.cache {
+        log_info!("nanodns: cache: off (cache_ttl=0s)");
     } else {
         log_info!("nanodns: cache: off");
     }
     log_info!("nanodns: max_inflight: {}", config.max_inflight);
+    if config.log_queries {
+        log_info!("nanodns: log_queries: on");
+    }
     if let Some(path) = &config.block_file {
         let what = match config.block_response {
             BlockResponse::NxDomain => "NXDOMAIN".to_string(),
@@ -98,59 +129,56 @@ fn main() {
     }
 }
 
-/// Parse CLI arguments and return `(config_path, was_config_explicit)`.
-fn parse_args(args: impl Iterator<Item = String>) -> (String, bool) {
+/// Parse CLI arguments strictly; invalid or unknown flags return an error.
+fn parse_args(args: impl Iterator<Item = String>) -> Result<CliAction, String> {
     let mut args = args;
     let mut config_path = DEFAULT_CONFIG_PATH.to_string();
     let mut explicit = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--config" => {
-                if let Some(path) = args.next() {
-                    config_path = path;
-                    explicit = true;
-                } else {
-                    log_err!(
-                        "nanodns: --config requires a value, keeping {}",
-                        config_path
-                    );
+                let path = args
+                    .next()
+                    .ok_or_else(|| "--config requires a value".to_string())?;
+                if path.is_empty() {
+                    return Err("--config requires a non-empty value".to_string());
                 }
+                config_path = path;
+                explicit = true;
             }
-            "-h" | "--help" => {
-                log_info!("Usage: nanodns [--config <path>]");
-                std::process::exit(0);
-            }
+            "-h" | "--help" => return Ok(CliAction::Help),
             other => {
                 if let Some(path) = other.strip_prefix("--config=") {
                     if path.is_empty() {
-                        log_err!(
-                            "nanodns: --config= requires a value, keeping {}",
-                            config_path
-                        );
-                    } else {
-                        config_path = path.to_string();
-                        explicit = true;
+                        return Err("--config= requires a value".to_string());
                     }
+                    config_path = path.to_string();
+                    explicit = true;
                 } else {
-                    log_err!("nanodns: unknown argument: {}", other);
+                    return Err(format!("unknown argument: {other}"));
                 }
             }
         }
     }
-    (config_path, explicit)
+    Ok(CliAction::Run {
+        config_path,
+        explicit,
+    })
 }
 
 /// Load config from disk; built-in defaults apply only when the default file is missing.
-fn load_config(path: &str, explicit: bool) -> Result<Config, Box<dyn std::error::Error>> {
+///
+/// Returns `(config, loaded_from_file)`.
+fn load_config(path: &str, explicit: bool) -> Result<(Config, bool), Box<dyn std::error::Error>> {
     match Config::from_file(path) {
-        Ok(cfg) => Ok(cfg),
+        Ok(cfg) => Ok((cfg, true)),
         Err(e) => {
             let is_not_found = e
                 .downcast_ref::<std::io::Error>()
                 .is_some_and(|io_err| io_err.kind() == std::io::ErrorKind::NotFound);
             if is_not_found && !explicit {
                 log_err!("nanodns: config {} not found, using defaults", path);
-                Ok(Config::default())
+                Ok((Config::default(), false))
             } else {
                 Err(e)
             }
@@ -171,20 +199,32 @@ mod tests {
     }
 
     #[test]
-    fn parse_args_handles_config_variants_and_trailing_flags() {
-        let args = ["--config", "/tmp/a.conf", "--unknown"]
-            .into_iter()
-            .map(String::from);
-        assert_eq!(parse_args(args), ("/tmp/a.conf".to_string(), true));
+    fn parse_args_handles_config_variants_and_rejects_errors() {
+        let args = ["--config", "/tmp/a.conf"].into_iter().map(String::from);
+        assert!(matches!(
+            parse_args(args),
+            Ok(CliAction::Run { config_path, explicit: true }) if config_path == "/tmp/a.conf"
+        ));
 
         let args = ["--config=/tmp/b.conf"].into_iter().map(String::from);
-        assert_eq!(parse_args(args), ("/tmp/b.conf".to_string(), true));
-
-        let args = ["--config="].into_iter().map(String::from);
-        assert_eq!(parse_args(args), (DEFAULT_CONFIG_PATH.to_string(), false));
+        assert!(matches!(
+            parse_args(args),
+            Ok(CliAction::Run { config_path, explicit: true }) if config_path == "/tmp/b.conf"
+        ));
 
         let args = std::iter::empty::<String>();
-        assert_eq!(parse_args(args), (DEFAULT_CONFIG_PATH.to_string(), false));
+        assert!(matches!(
+            parse_args(args),
+            Ok(CliAction::Run { config_path, explicit: false }) if config_path == DEFAULT_CONFIG_PATH
+        ));
+
+        assert!(matches!(
+            parse_args(["--help"].into_iter().map(String::from)),
+            Ok(CliAction::Help)
+        ));
+        assert!(parse_args(["--config"].into_iter().map(String::from)).is_err());
+        assert!(parse_args(["--config="].into_iter().map(String::from)).is_err());
+        assert!(parse_args(["--unknown"].into_iter().map(String::from)).is_err());
     }
 
     #[test]
@@ -194,7 +234,8 @@ mod tests {
             std::process::id()
         ));
         let missing_str = missing.to_string_lossy().into_owned();
-        assert!(load_config(&missing_str, false).is_ok());
+        let (_, loaded) = load_config(&missing_str, false).unwrap();
+        assert!(!loaded);
         assert!(load_config(&missing_str, true).is_err());
 
         let invalid_path = std::env::temp_dir().join(format!(
@@ -211,7 +252,8 @@ mod tests {
             std::env::temp_dir().join(format!("nanodns-valid-config-{}.conf", std::process::id()));
         let _valid_guard = TempFileGuard(valid_path.clone());
         std::fs::write(&valid_path, "domain=home\n").unwrap();
-        let cfg = load_config(&valid_path.to_string_lossy(), true).unwrap();
+        let (cfg, loaded) = load_config(&valid_path.to_string_lossy(), true).unwrap();
+        assert!(loaded);
         assert_eq!(cfg.domain, "home");
     }
 }

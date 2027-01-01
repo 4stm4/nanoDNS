@@ -19,26 +19,31 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{ErrorKind, Read};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, ToSocketAddrs};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::blocklist::{self, Blocklist};
 use crate::cache::Cache;
-use crate::config::{BlockResponse, Config};
+use crate::config::{self, BlockResponse, Config};
 use crate::dns::{self, Query};
 use crate::forward::{self, Transport};
 use crate::leases::{self, Lease};
 
-/// Minimum interval between file mtime checks.
+/// Minimum interval between file metadata checks.
 const RELOAD_INTERVAL: Duration = Duration::from_secs(2);
+/// Cache lifetime for resolved hostname upstreams.
+const UPSTREAM_DNS_CACHE_TTL: Duration = Duration::from_secs(60);
 
-/// Shared state for an mtime-reloaded file.
+/// File identity fingerprint used for hot-reload change detection.
+type FileStat = (SystemTime, u64);
+
+/// Shared state for a hot-reloaded file.
 struct FileState<T> {
     path: Option<String>,
     data: T,
     last_reload: Instant,
-    last_mtime: Option<SystemTime>,
+    last_stat: Option<FileStat>,
     in_progress: bool,
 }
 
@@ -53,25 +58,26 @@ impl<T> Drop for ReloadGuard<'_, T> {
     }
 }
 
-/// Open a file once and read its content together with the same inode's `mtime` (no TOCTOU).
-fn read_file_with_mtime(path: &str) -> std::io::Result<(String, SystemTime)> {
+/// Open a file once and read its content together with the same inode's `(mtime, len)` (no TOCTOU).
+fn read_file_with_stat(path: &str) -> std::io::Result<(String, FileStat)> {
     let mut file = File::open(path)?;
-    let mtime = file.metadata()?.modified()?;
+    let meta = file.metadata()?;
+    let stat = (meta.modified()?, meta.len());
     let mut text = String::new();
     file.read_to_string(&mut text)?;
-    Ok((text, mtime))
+    Ok((text, stat))
 }
 
-/// Load initial file state; record `last_mtime` only when reading succeeds.
+/// Load initial file state; record `last_stat` only when reading succeeds.
 fn load_initial_state<T>(
     path: Option<String>,
     label: &str,
     parse_fn: fn(&str) -> T,
     empty_fn: fn() -> T,
 ) -> Mutex<FileState<T>> {
-    let (data, last_mtime) = match &path {
-        Some(p) => match read_file_with_mtime(p) {
-            Ok((text, mtime)) => (parse_fn(&text), Some(mtime)),
+    let (data, last_stat) = match &path {
+        Some(p) => match read_file_with_stat(p) {
+            Ok((text, stat)) => (parse_fn(&text), Some(stat)),
             Err(e) => {
                 log_err!("{label}: failed to read {p}: {e} (skipping)");
                 (empty_fn(), None)
@@ -83,7 +89,7 @@ fn load_initial_state<T>(
         path,
         data,
         last_reload: Instant::now(),
-        last_mtime,
+        last_stat,
         in_progress: false,
     })
 }
@@ -98,7 +104,7 @@ fn maybe_reload<T>(
     parse_fn: fn(&str) -> T,
     on_reloaded: impl FnOnce(&str, &T),
 ) {
-    let (path, last_mtime) = {
+    let (path, last_stat) = {
         let mut state = mutex.lock().unwrap();
         let Some(path) = state.path.clone() else {
             return;
@@ -108,39 +114,39 @@ fn maybe_reload<T>(
         }
         state.last_reload = Instant::now();
         state.in_progress = true;
-        (path, state.last_mtime)
+        (path, state.last_stat)
     };
     let _reload_guard = ReloadGuard(mutex);
 
-    let stat_mtime = match std::fs::metadata(&path).and_then(|m| m.modified()) {
-        Ok(mtime) => mtime,
+    let stat = match std::fs::metadata(&path).and_then(|m| Ok((m.modified()?, m.len()))) {
+        Ok(stat) => stat,
         Err(e) => {
             if e.kind() == ErrorKind::NotFound
-                && last_mtime.is_some()
+                && last_stat.is_some()
                 && let Some(empty) = clear_on_not_found
             {
                 let mut state = mutex.lock().unwrap();
                 state.data = empty();
-                state.last_mtime = None;
+                state.last_stat = None;
                 log_err!("{label}: file {path} removed, clearing cached entries");
             }
             return;
         }
     };
-    if Some(stat_mtime) == last_mtime {
+    if Some(stat) == last_stat {
         return;
     }
 
-    match read_file_with_mtime(&path) {
-        Ok((text, mtime)) => {
-            if Some(mtime) == last_mtime {
+    match read_file_with_stat(&path) {
+        Ok((text, stat)) => {
+            if Some(stat) == last_stat {
                 return;
             }
             let new_data = parse_fn(&text);
             on_reloaded(&path, &new_data);
             let mut state = mutex.lock().unwrap();
             state.data = new_data;
-            state.last_mtime = Some(mtime);
+            state.last_stat = Some(stat);
         }
         Err(e) => {
             if e.kind() == ErrorKind::NotFound
@@ -148,14 +154,16 @@ fn maybe_reload<T>(
             {
                 let mut state = mutex.lock().unwrap();
                 state.data = empty();
-                state.last_mtime = None;
+                state.last_stat = None;
+                log_err!("{label}: file {path} removed, clearing cached entries");
+            } else {
+                log_err!("{label}: failed to reload {path}: {e} (keeping previous data)");
             }
-            log_err!("{label}: failed to reload {path}: {e} (keeping previous data)");
         }
     }
 }
 
-/// Parse `upstream_file`: supports `ip:port` entries and bare IPs (port 53).
+/// Parse `upstream_file`: supports `ip:port` (port > 0) and bare IPs (port 53).
 fn parse_upstreams(text: &str) -> Vec<String> {
     let mut servers = Vec::new();
     for raw in text.lines() {
@@ -163,18 +171,29 @@ fn parse_upstreams(text: &str) -> Vec<String> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        if let Ok(addr) = line.parse::<SocketAddr>() {
-            servers.push(addr.to_string());
-        } else if let Ok(ip) = line.parse::<IpAddr>() {
-            servers.push(SocketAddr::new(ip, 53).to_string());
+        if let Ok(Some(addr)) = config::parse_numeric_upstream(line) {
+            servers.push(addr);
         }
     }
     servers
 }
 
-/// Return whether an upstream reply is cacheable (QR=1, not truncated, NOERROR/NXDOMAIN including EDNS0).
+/// Only cache responses to recursive, checking-enabled queries (`RD=1`, `CD=0`).
+fn should_use_cache(query: &Query) -> bool {
+    let flags = query.header.flags;
+    flags & 0x0100 != 0 && flags & 0x0010 == 0
+}
+
+/// Return whether an upstream reply is cacheable (QR=1, not truncated, non-referral,
+/// valid Additional/OPT section, and NOERROR/NXDOMAIN including EDNS0).
 fn should_cache_response(resp: &[u8]) -> bool {
     if resp.len() < 12 || resp[2] & 0x80 == 0 || resp[2] & 2 != 0 {
+        return false;
+    }
+    let aa = resp[2] & 0x04 != 0;
+    let ra = resp[3] & 0x80 != 0;
+    let ancount = u16::from_be_bytes([resp[6], resp[7]]);
+    if !ra && !aa && ancount == 0 {
         return false;
     }
     matches!(
@@ -185,12 +204,25 @@ fn should_cache_response(resp: &[u8]) -> bool {
     )
 }
 
-/// Resolver state: config, leases, blocklist, upstream_file, and cache.
+/// Echo an EDNS0 OPT record when the client sent an EDNS0 query.
+fn finish_local(raw: &[u8], mut response: Vec<u8>) -> Vec<u8> {
+    dns::maybe_append_edns_opt(raw, &mut response);
+    response
+}
+
+/// Cached resolved addresses for hostname-based upstreams.
+struct ResolvedUpstream {
+    addrs: Vec<String>,
+    expires_at: Instant,
+}
+
+/// Resolver state: config, leases, blocklist, upstream_file, upstream DNS cache, and response cache.
 pub struct Resolver {
     config: Config,
     leases: Mutex<FileState<HashMap<String, Lease>>>,
     blocklist: Mutex<FileState<Blocklist>>,
     upstreams: Mutex<FileState<Vec<String>>>,
+    resolved_upstreams: Mutex<HashMap<String, ResolvedUpstream>>,
     cache: Mutex<Cache>,
     router_fqdn: String,
     domain_suffix: String,
@@ -223,6 +255,7 @@ impl Resolver {
             parse_upstreams,
             Vec::new,
         );
+        let resolved_upstreams = Mutex::new(HashMap::new());
 
         let cache = Mutex::new(Cache::new(
             config.cache,
@@ -236,6 +269,7 @@ impl Resolver {
             leases,
             blocklist,
             upstreams,
+            resolved_upstreams,
             cache,
             router_fqdn,
             domain_suffix,
@@ -275,6 +309,68 @@ impl Resolver {
         }
     }
 
+    /// Expand upstreams to numeric `SocketAddr` strings, caching hostname lookups.
+    fn resolve_upstreams(&self, upstreams: Vec<String>) -> Result<Vec<String>, std::io::Error> {
+        let mut resolved = Vec::with_capacity(upstreams.len());
+        let mut last_err = None;
+        for upstream in upstreams {
+            if let Ok(Some(addr)) = config::parse_numeric_upstream(&upstream) {
+                resolved.push(addr);
+                continue;
+            }
+            let now = Instant::now();
+            let cached = {
+                let map = self.resolved_upstreams.lock().unwrap();
+                map.get(&upstream).map(|e| (e.addrs.clone(), e.expires_at))
+            };
+            if let Some((addrs, expires_at)) = &cached
+                && *expires_at > now
+            {
+                resolved.extend(addrs.iter().cloned());
+                continue;
+            }
+            match upstream.to_socket_addrs() {
+                Ok(iter) => {
+                    let addrs: Vec<String> = iter.map(|a| a.to_string()).collect();
+                    if addrs.is_empty() {
+                        if let Some((stale, _)) = cached {
+                            resolved.extend(stale);
+                        } else {
+                            last_err = Some(std::io::Error::new(
+                                ErrorKind::NotFound,
+                                format!("upstream '{upstream}' resolved to no addresses"),
+                            ));
+                        }
+                    } else {
+                        if let Some(expires_at) = now.checked_add(UPSTREAM_DNS_CACHE_TTL) {
+                            self.resolved_upstreams.lock().unwrap().insert(
+                                upstream,
+                                ResolvedUpstream {
+                                    addrs: addrs.clone(),
+                                    expires_at,
+                                },
+                            );
+                        }
+                        resolved.extend(addrs);
+                    }
+                }
+                Err(e) => {
+                    if let Some((stale, _)) = cached {
+                        resolved.extend(stale);
+                    } else {
+                        last_err = Some(e);
+                    }
+                }
+            }
+        }
+        if resolved.is_empty()
+            && let Some(err) = last_err
+        {
+            return Err(err);
+        }
+        Ok(resolved)
+    }
+
     /// Return whether `name` belongs to the local zone (`domain` or `*.domain`).
     fn is_local_zone(&self, name: &str) -> bool {
         name == self.config.domain || name.ends_with(&self.domain_suffix)
@@ -301,18 +397,22 @@ impl Resolver {
             if let Some(lease) = store.data.get(host) {
                 let now = leases::unix_now();
                 // Skip expired leases (0 = never expires).
-                if lease.expires_at == 0 || lease.expires_at > now {
+                if lease.expires_at == 0 {
                     return Some((lease.ip, 60));
+                }
+                if lease.expires_at > now {
+                    let ttl = lease.expires_at.saturating_sub(now).min(60) as u32;
+                    return Some((lease.ip, ttl));
                 }
             }
         }
         None
     }
 
-    /// Resolve a query and return raw wire response bytes.
+    /// Resolve a query from local data, blocklist, or cache without any upstream network I/O.
     ///
-    /// `raw` is the original query packet forwarded verbatim to upstreams.
-    pub fn resolve(&self, query: &Query, raw: &[u8], transport: Transport) -> Vec<u8> {
+    /// Returns `None` when the query must be forwarded upstream.
+    pub fn resolve_local_or_cached(&self, query: &Query, raw: &[u8]) -> Option<Vec<u8>> {
         let name = query.question.name.as_str();
         let qtype = query.question.qtype;
         let qclass = query.question.qclass;
@@ -323,28 +423,43 @@ impl Resolver {
         // non-A/non-IN queries use cache if enabled, then forward upstream.
         if self.config.captive {
             if is_a_in {
-                log_info!("resolve: captive {} -> {}", name, self.config.captive_ip);
-                return dns::build_a_response(query, self.config.captive_ip, 60, true);
+                if self.config.log_queries {
+                    log_info!("resolve: captive {} -> {}", name, self.config.captive_ip);
+                }
+                return Some(finish_local(
+                    raw,
+                    dns::build_a_response(query, self.config.captive_ip, 60, true),
+                ));
             }
-            return self.cached_or_forward(query, raw, transport);
+            return self.lookup_cache(query, raw);
         }
 
         // 2-4. Local records (authoritative). Local entries beat the blocklist
         // so users cannot accidentally block their own services.
         if is_in && let Some((ip, ttl)) = self.local_a(name) {
             if is_a_in {
-                log_info!("resolve: local {} -> {}", name, ip);
-                return dns::build_a_response(query, ip, ttl, true);
+                if self.config.log_queries {
+                    log_info!("resolve: local {} -> {}", name, ip);
+                }
+                return Some(finish_local(
+                    raw,
+                    dns::build_a_response(query, ip, ttl, true),
+                ));
             }
             // Return NODATA for non-A queries on existing local names so
             // AAAA/TXT queries do not leak upstream.
-            return dns::build_error_response(query, dns::RCODE_NOERROR, true);
+            return Some(finish_local(
+                raw,
+                dns::build_error_response(query, dns::RCODE_NOERROR, true),
+            ));
         }
 
         // 5. Blocklist: blocked names are never forwarded or cached.
         if self.is_blocked(name) {
-            log_info!("resolve: blocked {}", name);
-            return match self.config.block_response {
+            if self.config.log_queries {
+                log_info!("resolve: blocked {}", name);
+            }
+            let resp = match self.config.block_response {
                 BlockResponse::NxDomain => {
                     dns::build_error_response(query, dns::RCODE_NXDOMAIN, true)
                 }
@@ -353,48 +468,77 @@ impl Resolver {
                 // leak upstream or trigger negative NXDOMAIN caching for A.
                 BlockResponse::Ip(_) => dns::build_error_response(query, dns::RCODE_NOERROR, true),
             };
+            return Some(finish_local(raw, resp));
         }
 
         // 6. Unknown name in the local zone -> authoritative NXDOMAIN.
         if is_in && self.is_local_zone(name) {
-            log_info!("resolve: NXDOMAIN {} (local zone, no record)", name);
-            return dns::build_error_response(query, dns::RCODE_NXDOMAIN, true);
+            if self.config.log_queries {
+                log_info!("resolve: NXDOMAIN {} (local zone, no record)", name);
+            }
+            return Some(finish_local(
+                raw,
+                dns::build_error_response(query, dns::RCODE_NXDOMAIN, true),
+            ));
         }
 
-        // 7-9. Cache lookup, otherwise forward upstream or return SERVFAIL.
-        self.cached_or_forward(query, raw, transport)
+        // 7. Cache lookup (only when RD=1 and CD=0).
+        self.lookup_cache(query, raw)
     }
 
-    /// Return a cached reply if present, otherwise forward upstream.
-    fn cached_or_forward(&self, query: &Query, raw: &[u8], transport: Transport) -> Vec<u8> {
+    /// Resolve a query and return raw wire response bytes.
+    ///
+    /// `raw` is the original query packet forwarded verbatim to upstreams.
+    pub fn resolve(&self, query: &Query, raw: &[u8], transport: Transport) -> Vec<u8> {
+        self.resolve_local_or_cached(query, raw)
+            .unwrap_or_else(|| self.forward_or_servfail(query, raw, transport))
+    }
+
+    /// Look up a cacheable query and rewrite ID and RD flags on hit.
+    fn lookup_cache(&self, query: &Query, raw: &[u8]) -> Option<Vec<u8>> {
+        if !should_use_cache(query) {
+            return None;
+        }
         let name = query.question.name.as_str();
         let qtype = query.question.qtype;
         let qclass = query.question.qclass;
-        if let Some(mut cached) = self.cache.lock().unwrap().get(name, qtype, qclass) {
-            // Rewrite DNS transaction ID to match the current query.
+        let dnssec_ok = dns::has_edns_do(raw);
+        let mut cached = self
+            .cache
+            .lock()
+            .unwrap()
+            .get(name, qtype, qclass, dnssec_ok)?;
+        // Rewrite DNS transaction ID and RD bit to match the current query.
+        if cached.len() >= 3 {
             let id = query.header.id.to_be_bytes();
-            if cached.len() >= 2 {
-                cached[0] = id[0];
-                cached[1] = id[1];
-            }
-            log_info!("resolve: cache hit {}", name);
-            return cached;
+            cached[0] = id[0];
+            cached[1] = id[1];
+            let rd = ((query.header.flags >> 8) as u8) & 0x01;
+            cached[2] = (cached[2] & !0x01) | rd;
         }
-        self.forward_or_servfail(query, raw, transport)
+        if self.config.log_queries {
+            log_info!("resolve: cache hit {}", name);
+        }
+        Some(cached)
     }
 
     /// Forward upstream and cache eligible responses; return SERVFAIL on failure.
     ///
     /// Network I/O runs with no locks held; the cache mutex is only acquired for insertion.
-    fn forward_or_servfail(&self, query: &Query, raw: &[u8], transport: Transport) -> Vec<u8> {
-        let upstreams = self.current_upstreams();
-        match forward::forward(raw, &upstreams, transport) {
+    pub fn forward_or_servfail(&self, query: &Query, raw: &[u8], transport: Transport) -> Vec<u8> {
+        let raw_upstreams = self.current_upstreams();
+        let result = self
+            .resolve_upstreams(raw_upstreams)
+            .and_then(|upstreams| forward::forward(raw, &upstreams, transport));
+        match result {
             Ok(resp) => {
-                if should_cache_response(&resp) {
+                if should_use_cache(query) && should_cache_response(&resp) {
+                    let dnssec_ok = dns::has_edns_do(raw);
                     self.cache.lock().unwrap().put(
                         &query.question.name,
                         query.question.qtype,
                         query.question.qclass,
+                        dnssec_ok,
                         resp.clone(),
                     );
                 }
@@ -403,7 +547,10 @@ impl Resolver {
             Err(e) => {
                 log_err!("resolve: SERVFAIL {}: {}", query.question.name, e);
                 // SERVFAIL is not authoritative.
-                dns::build_error_response(query, dns::RCODE_SERVFAIL, false)
+                finish_local(
+                    raw,
+                    dns::build_error_response(query, dns::RCODE_SERVFAIL, false),
+                )
             }
         }
     }
@@ -568,12 +715,58 @@ mod tests {
         r.cache
             .lock()
             .unwrap()
-            .put("example.com", type_aaaa, CLASS_IN, cached);
+            .put("example.com", type_aaaa, CLASS_IN, false, cached);
         let mut q = query("example.com", type_aaaa);
         q.header.id = 0x1234;
         let resp = r.resolve(&q, &[], Transport::Udp);
         assert_eq!(u16::from_be_bytes([resp[0], resp[1]]), 0x1234);
         assert_eq!(rcode(&resp), dns::RCODE_NOERROR);
+    }
+
+    #[test]
+    fn cache_lookup_respects_rd_cd_and_do_flags() {
+        let mut cfg = base_config();
+        cfg.cache = true;
+        let r = Resolver::new(cfg);
+        let mut cached = vec![0u8; 12];
+        cached[0..2].copy_from_slice(&0x0001u16.to_be_bytes());
+        cached[2..4].copy_from_slice(&0x8080u16.to_be_bytes()); // RD=0 in stored reply
+        r.cache
+            .lock()
+            .unwrap()
+            .put("example.com", TYPE_A, CLASS_IN, false, cached);
+
+        let mut rd_zero = query("example.com", TYPE_A);
+        rd_zero.header.flags = 0x0000; // RD=0
+        assert!(r.lookup_cache(&rd_zero, &[]).is_none());
+
+        let mut cd_one = query("example.com", TYPE_A);
+        cd_one.header.flags = 0x0110; // RD=1, CD=1
+        assert!(r.lookup_cache(&cd_one, &[]).is_none());
+
+        // EDNS0 DO=1 must miss the DO=0 entry.
+        let mut do_query = vec![0u8; 12];
+        do_query[10..12].copy_from_slice(&1u16.to_be_bytes());
+        do_query.push(0);
+        do_query.extend_from_slice(&41u16.to_be_bytes());
+        do_query.extend_from_slice(&1232u16.to_be_bytes());
+        do_query.extend_from_slice(&[0, 0, 0x80, 0]);
+        do_query.extend_from_slice(&0u16.to_be_bytes());
+        let q = query("example.com", TYPE_A);
+        assert!(r.lookup_cache(&q, &do_query).is_none());
+
+        // Normal RD=1, CD=0, DO=0 query hits cache and gets RD=1 rewritten.
+        let hit = r.lookup_cache(&q, &[]).unwrap();
+        assert_eq!(hit[2] & 0x01, 0x01);
+    }
+
+    #[test]
+    fn lease_ttl_is_capped_to_remaining_lifetime() {
+        let r = Resolver::new(base_config());
+        let expires_at = leases::unix_now() + 15;
+        insert_lease(&r, "short", Ipv4Addr::new(192, 168, 4, 33), expires_at);
+        let (_, ttl) = r.local_a("short.lan").unwrap();
+        assert!(ttl > 0 && ttl <= 15);
     }
 
     #[test]
@@ -604,7 +797,7 @@ mod tests {
     #[test]
     fn parse_upstreams_accepts_bare_ips_and_socket_addrs() {
         let parsed = parse_upstreams(
-            "# dhcp\n1.1.1.1\n8.8.4.4:5353\n2001:4860:4860::8888\n[::1]:5353\nbad\n",
+            "# dhcp\n1.1.1.1\n1.1.1.1:0\n8.8.4.4:5353\n2001:4860:4860::8888\n[::1]:5353\n[::1]:0\nbad\n",
         );
         assert_eq!(
             parsed,
@@ -630,7 +823,13 @@ mod tests {
         assert!(!should_cache_response(&make(0x8380))); // TC=1
         assert!(!should_cache_response(&make(0x8182))); // SERVFAIL
         assert!(!should_cache_response(&make(0x8185))); // REFUSED
+        assert!(!should_cache_response(&make(0x8100))); // referral: RA=0, AA=0, ANCOUNT=0
         assert!(!should_cache_response(&[0, 1, 0x81, 0x80])); // too short
+
+        // Malformed Additional section (ARCOUNT=1 with truncated RR) must not be cached.
+        let mut malformed_ar = make(0x8180);
+        malformed_ar[10..12].copy_from_slice(&1u16.to_be_bytes());
+        assert!(!should_cache_response(&malformed_ar));
 
         // EDNS0 extended RCODE BADVERS (16) has low bits == 0 and must not be cached.
         let mut badvers = make(0x8180);
@@ -708,7 +907,7 @@ mod tests {
             ..base_config()
         };
         let r = Resolver::new(cfg);
-        assert!(r.blocklist.lock().unwrap().last_mtime.is_none());
+        assert!(r.blocklist.lock().unwrap().last_stat.is_none());
 
         std::fs::write(&path, "ads.example.com\n").unwrap();
         {
@@ -725,7 +924,18 @@ mod tests {
         }
         assert!(r.is_blocked("ads.example.com"));
         assert!(!r.blocklist.lock().unwrap().in_progress);
-        assert!(r.blocklist.lock().unwrap().last_mtime.is_some());
+        assert!(r.blocklist.lock().unwrap().last_stat.is_some());
+
+        // Same mtime with a different recorded file length still triggers reload.
+        std::fs::write(&path, "tracker.example.com\n").unwrap();
+        {
+            let mut state = r.blocklist.lock().unwrap();
+            if let Some((mtime, _)) = state.last_stat {
+                state.last_stat = Some((mtime, 999));
+            }
+            state.last_reload = Instant::now() - RELOAD_INTERVAL * 2;
+        }
+        assert!(r.is_blocked("tracker.example.com"));
     }
 
     #[test]

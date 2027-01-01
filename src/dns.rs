@@ -156,6 +156,11 @@ fn is_valid_label(label: &str) -> bool {
         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
 }
 
+/// Validate a lowercased dot-separated domain name without trailing dot.
+pub fn is_valid_domain_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 253 && name.split('.').all(is_valid_label)
+}
+
 /// Parse a full DNS query: header and first question.
 pub fn parse_query(buf: &[u8]) -> Result<Query, DnsError> {
     let header = parse_header(buf)?;
@@ -297,65 +302,131 @@ fn skip_name(buf: &[u8], mut pos: usize) -> Option<usize> {
     }
 }
 
+/// Parsed EDNS0 OPT record fields.
+#[derive(Debug, Clone, Copy)]
+struct OptRecord {
+    payload_size: u16,
+    ext_rcode: u8,
+    version: u8,
+    dnssec_ok: bool,
+}
+
 /// Locate the EDNS0 OPT record in the Additional section.
-/// Returns `(udp_payload_size, extended_rcode_high_byte)`.
-fn find_opt_record(buf: &[u8]) -> Option<(u16, u8)> {
-    let header = parse_header(buf).ok()?;
+///
+/// Returns `Ok(None)` when the packet parses cleanly without an OPT record,
+/// `Ok(Some(opt))` when a single valid root-owned OPT record is present,
+/// and `Err(())` when any section is malformed or contains invalid/duplicate OPT records.
+fn parse_opt_record(buf: &[u8]) -> Result<Option<OptRecord>, ()> {
+    let header = parse_header(buf).map_err(|_| ())?;
     if header.arcount == 0 {
-        return None;
+        return Ok(None);
     }
     let mut pos = 12usize;
     for _ in 0..header.qdcount {
-        let next = skip_name(buf, pos)?;
-        let end = next.checked_add(4)?;
+        let next = skip_name(buf, pos).ok_or(())?;
+        let end = next.checked_add(4).ok_or(())?;
         if end > buf.len() {
-            return None;
+            return Err(());
         }
         pos = end;
     }
     let skip_rrs = header.ancount.saturating_add(header.nscount);
     for _ in 0..skip_rrs {
-        let next = skip_name(buf, pos)?;
-        let rdlen_bytes = buf.get(next + 8..next + 10)?;
+        let next = skip_name(buf, pos).ok_or(())?;
+        let rdlen_start = next.checked_add(8).ok_or(())?;
+        let rdlen_end = next.checked_add(10).ok_or(())?;
+        let rdlen_bytes = buf.get(rdlen_start..rdlen_end).ok_or(())?;
         let rdlen = u16::from_be_bytes([rdlen_bytes[0], rdlen_bytes[1]]) as usize;
-        let end = next.checked_add(10).and_then(|p| p.checked_add(rdlen))?;
+        let end = rdlen_end.checked_add(rdlen).ok_or(())?;
         if end > buf.len() {
-            return None;
+            return Err(());
         }
         pos = end;
     }
+    let mut found = None;
     for _ in 0..header.arcount {
-        let next = skip_name(buf, pos)?;
-        let fixed = buf.get(next..next + 10)?;
+        let name_start = pos;
+        let next = skip_name(buf, pos).ok_or(())?;
+        let fixed_end = next.checked_add(10).ok_or(())?;
+        let fixed = buf.get(next..fixed_end).ok_or(())?;
         let rtype = u16::from_be_bytes([fixed[0], fixed[1]]);
         let rclass = u16::from_be_bytes([fixed[2], fixed[3]]);
         let ext_rcode = fixed[4];
+        let version = fixed[5];
+        let dnssec_ok = fixed[6] & 0x80 != 0;
         let rdlen = u16::from_be_bytes([fixed[8], fixed[9]]) as usize;
-        let end = next.checked_add(10).and_then(|p| p.checked_add(rdlen))?;
+        let end = fixed_end.checked_add(rdlen).ok_or(())?;
         if end > buf.len() {
-            return None;
+            return Err(());
         }
         if rtype == TYPE_OPT {
-            return Some((rclass, ext_rcode));
+            // RFC 6891 §6.1.1–6.1.2: at most one OPT record, owner name MUST be root (0x00).
+            if found.is_some() || next != name_start + 1 || buf[name_start] != 0 {
+                return Err(());
+            }
+            found = Some(OptRecord {
+                payload_size: rclass,
+                ext_rcode,
+                version,
+                dnssec_ok,
+            });
         }
         pos = end;
     }
-    None
+    Ok(found)
 }
 
 /// Determine the maximum UDP response size for a query (512 without EDNS0,
 /// otherwise the OPT payload size clamped to `[512, 4096]`).
 pub fn udp_response_limit(buf: &[u8]) -> usize {
-    find_opt_record(buf)
-        .map(|(payload, _)| (payload as usize).clamp(MAX_UDP_STANDARD, MAX_UDP_EDNS))
+    parse_opt_record(buf)
+        .ok()
+        .flatten()
+        .map(|opt| (opt.payload_size as usize).clamp(MAX_UDP_STANDARD, MAX_UDP_EDNS))
         .unwrap_or(MAX_UDP_STANDARD)
 }
 
+/// Return true when `buf` carries a valid EDNS0 (version 0) OPT record.
+pub fn has_edns(buf: &[u8]) -> bool {
+    matches!(parse_opt_record(buf), Ok(Some(opt)) if opt.version == 0)
+}
+
+/// Return true when `buf` carries a valid EDNS0 (version 0) OPT record with DO=1.
+pub fn has_edns_do(buf: &[u8]) -> bool {
+    matches!(parse_opt_record(buf), Ok(Some(opt)) if opt.version == 0 && opt.dnssec_ok)
+}
+
+/// Append a root-owned EDNS0 OPT record (version 0, no options) when `ARCOUNT == 0`.
+pub fn append_edns_opt(response: &mut Vec<u8>, payload_size: u16, ext_rcode: u8) {
+    if response.len() < 12 || response.len() + 11 > usize::from(u16::MAX) {
+        return;
+    }
+    if u16::from_be_bytes([response[10], response[11]]) != 0 {
+        return;
+    }
+    response[10..12].copy_from_slice(&1u16.to_be_bytes());
+    response.push(0); // root owner name
+    response.extend_from_slice(&TYPE_OPT.to_be_bytes());
+    response.extend_from_slice(&payload_size.to_be_bytes());
+    response.extend_from_slice(&[ext_rcode, 0, 0, 0]); // ext RCODE, version 0, flags 0
+    response.extend_from_slice(&0u16.to_be_bytes()); // RDLENGTH 0
+}
+
+/// Echo a minimal EDNS0 OPT record on locally built responses to EDNS0 queries.
+pub fn maybe_append_edns_opt(query_bytes: &[u8], response: &mut Vec<u8>) {
+    if has_edns(query_bytes) {
+        append_edns_opt(response, MAX_UDP_EDNS as u16, 0);
+    }
+}
+
 /// Return the full response RCODE including the upper 8 bits from an EDNS0 OPT record.
+///
+/// Returns `None` when the header is missing or the Additional/OPT section is malformed.
 pub fn response_rcode(buf: &[u8]) -> Option<u16> {
     let header = parse_header(buf).ok()?;
     let low = header.flags & 0x000F;
-    let high = find_opt_record(buf).map_or(0, |(_, ext)| u16::from(ext));
+    let opt = parse_opt_record(buf).ok()?;
+    let high = opt.map_or(0, |o| u16::from(o.ext_rcode));
     Some((high << 4) | low)
 }
 
@@ -558,6 +629,78 @@ mod tests {
         assert_eq!(response_rcode(&with_opt_ext(0, 1)), Some(16)); // BADVERS
         assert_eq!(response_rcode(&with_opt_ext(2, 1)), Some(18)); // BADTIME
         assert_eq!(response_rcode(&[0, 1, 2]), None);
+
+        // Malformed Additional section (ARCOUNT=1 with truncated RR) returns None.
+        let mut malformed = make_query("example.com", TYPE_A);
+        malformed[2] = 0x81;
+        malformed[3] = 0x80;
+        malformed[10..12].copy_from_slice(&1u16.to_be_bytes());
+        assert_eq!(response_rcode(&malformed), None);
+
+        // Non-root OPT owner name is rejected.
+        let mut bad_owner = make_query("example.com", TYPE_A);
+        bad_owner[2] = 0x81;
+        bad_owner[3] = 0x80;
+        bad_owner[10..12].copy_from_slice(&1u16.to_be_bytes());
+        encode_name("bad", &mut bad_owner);
+        bad_owner.extend_from_slice(&TYPE_OPT.to_be_bytes());
+        bad_owner.extend_from_slice(&1232u16.to_be_bytes());
+        bad_owner.extend_from_slice(&[1, 0, 0, 0]);
+        bad_owner.extend_from_slice(&0u16.to_be_bytes());
+        assert_eq!(response_rcode(&bad_owner), None);
+
+        // Duplicate OPT records are rejected.
+        let mut dup_opt = with_opt_ext(0, 0);
+        dup_opt[10..12].copy_from_slice(&2u16.to_be_bytes());
+        dup_opt.push(0);
+        dup_opt.extend_from_slice(&TYPE_OPT.to_be_bytes());
+        dup_opt.extend_from_slice(&1232u16.to_be_bytes());
+        dup_opt.extend_from_slice(&[0, 0, 0, 0]);
+        dup_opt.extend_from_slice(&0u16.to_be_bytes());
+        assert_eq!(response_rcode(&dup_opt), None);
+    }
+
+    #[test]
+    fn edns_do_and_opt_append_work() {
+        let mut query = make_query("example.com", TYPE_A);
+        assert!(!has_edns(&query));
+        assert!(!has_edns_do(&query));
+
+        query[10..12].copy_from_slice(&1u16.to_be_bytes());
+        query.push(0);
+        query.extend_from_slice(&TYPE_OPT.to_be_bytes());
+        query.extend_from_slice(&1232u16.to_be_bytes());
+        query.extend_from_slice(&[0, 0, 0x80, 0]); // DO=1
+        query.extend_from_slice(&0u16.to_be_bytes());
+        assert!(has_edns(&query));
+        assert!(has_edns_do(&query));
+
+        let parsed = parse_query(&query).unwrap();
+        let mut resp = build_a_response(&parsed, Ipv4Addr::new(1, 2, 3, 4), 60, true);
+        maybe_append_edns_opt(&query, &mut resp);
+        assert_eq!(u16::from_be_bytes([resp[10], resp[11]]), 1);
+        assert!(has_edns(&resp));
+    }
+
+    #[test]
+    fn valid_domain_name_rejects_bad_labels_and_length() {
+        assert!(is_valid_domain_name("lan"));
+        assert!(is_valid_domain_name("router.lan"));
+        assert!(is_valid_domain_name("_http._tcp.example.com"));
+        assert!(!is_valid_domain_name(""));
+        assert!(!is_valid_domain_name("bad host"));
+        assert!(!is_valid_domain_name("a..b"));
+        assert!(!is_valid_domain_name("-bad.lan"));
+        assert!(!is_valid_domain_name("bad-.lan"));
+        let too_long = format!(
+            "{}.{}.{}.{}",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(62)
+        );
+        assert_eq!(too_long.len(), 254);
+        assert!(!is_valid_domain_name(&too_long));
     }
 
     #[test]

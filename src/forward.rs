@@ -1,6 +1,6 @@
 //! Forward DNS queries to the configured resolvers with bounded I/O.
 use std::io;
-use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::time::{Duration, Instant};
 
 use crate::dns;
@@ -100,19 +100,26 @@ fn exchange_with_fns(
 
 /// Parse an upstream address without invoking system DNS for IP or `ip:port` entries.
 fn resolve_upstream_addrs(upstream: &str) -> io::Result<Vec<SocketAddr>> {
-    if let Ok(addr) = upstream.parse::<SocketAddr>() {
-        return Ok(vec![addr]);
-    }
-    if let Ok(ip) = upstream.parse::<IpAddr>() {
-        return Ok(vec![SocketAddr::new(ip, 53)]);
+    if let Some(normalized) = crate::config::parse_numeric_upstream(upstream)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?
+    {
+        return Ok(vec![normalized.parse().map_err(io::Error::other)?]);
     }
     Ok(upstream.to_socket_addrs()?.collect())
 }
 
-pub fn forward(packet: &[u8], upstreams: &[String], transport: Transport) -> io::Result<Vec<u8>> {
+fn forward_with_fn(
+    packet: &[u8],
+    upstreams: &[String],
+    transport: Transport,
+    mut resolve_addrs: impl FnMut(&str) -> io::Result<Vec<SocketAddr>>,
+    mut exchange: impl FnMut(&[u8], SocketAddr, Transport) -> io::Result<Vec<u8>>,
+) -> io::Result<Vec<u8>> {
     let mut last = io::Error::new(io::ErrorKind::NotFound, "no DNS upstream configured");
+    let mut truncated_fallback: Option<Vec<u8>> = None;
+    let mut servfail_fallback: Option<Vec<u8>> = None;
     for upstream in upstreams {
-        let addresses = match resolve_upstream_addrs(upstream) {
+        let addresses = match resolve_addrs(upstream) {
             Ok(addresses) => addresses,
             Err(error) => {
                 last = error;
@@ -120,13 +127,44 @@ pub fn forward(packet: &[u8], upstreams: &[String], transport: Transport) -> io:
             }
         };
         for address in addresses {
-            match exchange_with_fns(packet, transport, |p| udp(p, address), |p| tcp(p, address)) {
-                Ok(response) => return Ok(response),
+            match exchange(packet, address, transport) {
+                Ok(response) => {
+                    if matches!(transport, Transport::Udp)
+                        && response.len() >= 3
+                        && response[2] & FLAG_TC != 0
+                    {
+                        truncated_fallback.get_or_insert(response);
+                        continue;
+                    }
+                    if dns::response_rcode(&response) == Some(u16::from(dns::RCODE_SERVFAIL)) {
+                        servfail_fallback.get_or_insert(response);
+                        continue;
+                    }
+                    return Ok(response);
+                }
                 Err(error) => last = error,
             }
         }
     }
-    Err(last)
+    truncated_fallback.or(servfail_fallback).ok_or(last)
+}
+
+pub fn forward(packet: &[u8], upstreams: &[String], transport: Transport) -> io::Result<Vec<u8>> {
+    forward_with_fn(
+        packet,
+        upstreams,
+        transport,
+        resolve_upstream_addrs,
+        |p, address, t| exchange_with_fns(p, t, |req| udp(req, address), |req| tcp(req, address)),
+    )
+}
+
+fn remaining_timeout(deadline: Instant, message: &'static str) -> io::Result<Duration> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(io::Error::new(io::ErrorKind::TimedOut, message));
+    }
+    Ok(remaining)
 }
 
 struct DeadlineReader<'a, R> {
@@ -137,13 +175,7 @@ struct DeadlineReader<'a, R> {
 
 impl<R: io::Read> io::Read for DeadlineReader<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let remaining = self.deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "upstream TCP deadline exceeded",
-            ));
-        }
+        let remaining = remaining_timeout(self.deadline, "upstream TCP deadline exceeded")?;
         (self.set_timeout)(self.inner, remaining)?;
         self.inner.read(buf)
     }
@@ -163,13 +195,7 @@ fn udp(packet: &[u8], address: SocketAddr) -> io::Result<Vec<u8>> {
     // +1 byte detects replies > 4096 without allocating 64 KiB on the heap per query.
     let mut response = [0u8; dns::MAX_UDP_EDNS + 1];
     loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "upstream UDP deadline exceeded",
-            ));
-        }
+        let remaining = remaining_timeout(deadline, "upstream UDP deadline exceeded")?;
         socket.set_read_timeout(Some(remaining))?;
         let length = socket.recv(&mut response)?;
         if validate_reply(packet, &response[..length]).is_ok() {
@@ -179,9 +205,11 @@ fn udp(packet: &[u8], address: SocketAddr) -> io::Result<Vec<u8>> {
 }
 
 fn tcp(packet: &[u8], address: SocketAddr) -> io::Result<Vec<u8>> {
-    let mut stream = TcpStream::connect_timeout(&address, UPSTREAM_TIMEOUT)?;
     let deadline = Instant::now() + UPSTREAM_TIMEOUT;
-    stream.set_write_timeout(Some(UPSTREAM_TIMEOUT))?;
+    let remaining = remaining_timeout(deadline, "upstream TCP deadline exceeded")?;
+    let mut stream = TcpStream::connect_timeout(&address, remaining)?;
+    let remaining = remaining_timeout(deadline, "upstream TCP deadline exceeded")?;
+    stream.set_write_timeout(Some(remaining))?;
     dns::write_tcp_frame(&mut stream, packet)?;
     let mut reader = DeadlineReader {
         inner: &mut stream,
@@ -389,5 +417,80 @@ mod tests {
             resolve_upstream_addrs("9.9.9.9").unwrap(),
             vec!["9.9.9.9:53".parse().unwrap()]
         );
+        assert!(resolve_upstream_addrs("1.1.1.1:0").is_err());
+    }
+
+    #[test]
+    fn forward_fails_over_on_servfail_and_truncated_udp() {
+        let req = packet(0x1234, 0x0100);
+        let upstreams = vec!["1.1.1.1:53".to_string(), "8.8.8.8:53".to_string()];
+        let servfail = packet(0x1234, 0x8182);
+        let truncated = packet(0x1234, 0x8380);
+        let ok = packet(0x1234, 0x8180);
+
+        let res = forward_with_fn(
+            &req,
+            &upstreams,
+            Transport::Udp,
+            resolve_upstream_addrs,
+            |_, addr, _| {
+                if addr.to_string() == "1.1.1.1:53" {
+                    Ok(servfail.clone())
+                } else {
+                    Ok(ok.clone())
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(res, ok);
+
+        let res_tc = forward_with_fn(
+            &req,
+            &upstreams,
+            Transport::Udp,
+            resolve_upstream_addrs,
+            |_, addr, _| {
+                if addr.to_string() == "1.1.1.1:53" {
+                    Ok(truncated.clone())
+                } else {
+                    Ok(ok.clone())
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(res_tc, ok);
+
+        // If the second upstream fails, return the first TC=1 / SERVFAIL reply.
+        let fallback_tc = forward_with_fn(
+            &req,
+            &upstreams,
+            Transport::Udp,
+            resolve_upstream_addrs,
+            |_, addr, _| {
+                if addr.to_string() == "1.1.1.1:53" {
+                    Ok(truncated.clone())
+                } else {
+                    Err(io::Error::new(io::ErrorKind::TimedOut, "down"))
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(fallback_tc, truncated);
+
+        let fallback_sf = forward_with_fn(
+            &req,
+            &upstreams,
+            Transport::Udp,
+            resolve_upstream_addrs,
+            |_, addr, _| {
+                if addr.to_string() == "1.1.1.1:53" {
+                    Ok(servfail.clone())
+                } else {
+                    Err(io::Error::new(io::ErrorKind::TimedOut, "down"))
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(fallback_sf, servfail);
     }
 }
