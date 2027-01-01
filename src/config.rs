@@ -2,7 +2,6 @@
 //!
 //! Unknown keys and blank lines are ignored; lines starting with `#` are comments.
 
-use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 /// Static A record defined in the config.
@@ -92,8 +91,6 @@ impl Config {
         // Accumulate upstream entries separately; replace default only if at least one is provided.
         let mut upstream: Vec<String> = Vec::new();
         let mut records: Vec<StaticRecord> = Vec::new();
-        // Store scalar keys in a map so the last occurrence wins.
-        let mut simple: HashMap<String, String> = HashMap::new();
 
         for (lineno, raw) in text.lines().enumerate() {
             let line = raw.trim();
@@ -152,77 +149,118 @@ impl Config {
                         e
                     ),
                 },
-                _ => {
-                    simple.insert(key.to_string(), value.to_string());
+                "listen" => {
+                    validate_listen(value).map_err(|e| {
+                        format!("line {}: invalid listen value '{value}': {e}", lineno + 1)
+                    })?;
+                    cfg.listen = value.to_string();
                 }
+                "domain" => {
+                    let domain = normalize_name(value);
+                    if !crate::dns::is_valid_domain_name(&domain) {
+                        return Err(
+                            format!("line {}: invalid domain '{domain}'", lineno + 1).into()
+                        );
+                    }
+                    cfg.domain = domain;
+                }
+                "router_name" => {
+                    let router_name = normalize_name(value);
+                    if !crate::dns::is_valid_domain_name(&router_name) {
+                        return Err(format!(
+                            "line {}: invalid router_name '{router_name}'",
+                            lineno + 1
+                        )
+                        .into());
+                    }
+                    cfg.router_name = router_name;
+                }
+                "router_ip" => {
+                    cfg.router_ip = value.parse().map_err(|e| {
+                        format!("line {}: invalid router_ip '{value}': {e}", lineno + 1)
+                    })?;
+                }
+                "upstream_file" => cfg.upstream_file = non_empty(value),
+                "lease_file" => cfg.lease_file = non_empty(value),
+                "cache" => {
+                    cfg.cache = parse_bool(value).map_err(|e| {
+                        format!("line {}: invalid cache value '{value}': {e}", lineno + 1)
+                    })?;
+                }
+                "cache_max_entries" => {
+                    let max_entries: usize = value.parse().map_err(|e| {
+                        format!(
+                            "line {}: invalid cache_max_entries '{value}': {e}",
+                            lineno + 1
+                        )
+                    })?;
+                    if max_entries == 0 {
+                        return Err(format!(
+                            "line {}: cache_max_entries must be greater than 0",
+                            lineno + 1
+                        )
+                        .into());
+                    }
+                    cfg.cache_max_entries = max_entries;
+                }
+                "cache_ttl" => {
+                    let cache_ttl: u64 = value.parse().map_err(|e| {
+                        format!("line {}: invalid cache_ttl '{value}': {e}", lineno + 1)
+                    })?;
+                    if cache_ttl > MAX_CACHE_TTL_SECS {
+                        return Err(format!(
+                            "line {}: cache_ttl must be <= {MAX_CACHE_TTL_SECS}",
+                            lineno + 1
+                        )
+                        .into());
+                    }
+                    cfg.cache_ttl = cache_ttl;
+                }
+                "max_inflight" => {
+                    let max_inflight: usize = value.parse().map_err(|e| {
+                        format!("line {}: invalid max_inflight '{value}': {e}", lineno + 1)
+                    })?;
+                    if max_inflight == 0 {
+                        return Err(format!(
+                            "line {}: max_inflight must be greater than 0",
+                            lineno + 1
+                        )
+                        .into());
+                    }
+                    cfg.max_inflight = max_inflight;
+                }
+                "log_queries" => {
+                    cfg.log_queries = parse_bool(value).map_err(|e| {
+                        format!(
+                            "line {}: invalid log_queries value '{value}': {e}",
+                            lineno + 1
+                        )
+                    })?;
+                }
+                "block_file" => cfg.block_file = non_empty(value),
+                "block_response" => {
+                    cfg.block_response = if value.eq_ignore_ascii_case("nxdomain") {
+                        BlockResponse::NxDomain
+                    } else {
+                        BlockResponse::Ip(value.parse().map_err(|e| {
+                            format!("line {}: invalid block_response '{value}': {e}", lineno + 1)
+                        })?)
+                    };
+                }
+                "captive" => {
+                    cfg.captive = parse_bool(value).map_err(|e| {
+                        format!("line {}: invalid captive value '{value}': {e}", lineno + 1)
+                    })?;
+                }
+                "captive_ip" => {
+                    cfg.captive_ip = value.parse().map_err(|e| {
+                        format!("line {}: invalid captive_ip '{value}': {e}", lineno + 1)
+                    })?;
+                }
+                _ => {}
             }
         }
 
-        if let Some(v) = simple.get("listen") {
-            validate_listen(v).map_err(|e| format!("invalid listen value '{v}': {e}"))?;
-            cfg.listen = v.clone();
-        }
-        if let Some(v) = simple.get("domain") {
-            let domain = normalize_name(v);
-            if !crate::dns::is_valid_domain_name(&domain) {
-                return Err(format!("invalid domain '{domain}'").into());
-            }
-            cfg.domain = domain;
-        }
-        if let Some(v) = simple.get("router_name") {
-            let router_name = normalize_name(v);
-            if !crate::dns::is_valid_domain_name(&router_name) {
-                return Err(format!("invalid router_name '{router_name}'").into());
-            }
-            cfg.router_name = router_name;
-        }
-        if let Some(v) = simple.get("router_ip") {
-            cfg.router_ip = v.parse()?;
-        }
-        cfg.upstream_file = non_empty(simple.get("upstream_file"));
-        cfg.lease_file = non_empty(simple.get("lease_file"));
-        if let Some(v) = simple.get("cache") {
-            cfg.cache = parse_bool(v).map_err(|e| format!("invalid cache value '{v}': {e}"))?;
-        }
-        if let Some(v) = simple.get("cache_max_entries") {
-            let max_entries: usize = v.parse()?;
-            if max_entries == 0 {
-                return Err("cache_max_entries must be greater than 0".into());
-            }
-            cfg.cache_max_entries = max_entries;
-        }
-        if let Some(v) = simple.get("cache_ttl") {
-            let cache_ttl: u64 = v.parse()?;
-            if cache_ttl > MAX_CACHE_TTL_SECS {
-                return Err(format!("cache_ttl must be <= {MAX_CACHE_TTL_SECS}").into());
-            }
-            cfg.cache_ttl = cache_ttl;
-        }
-        if let Some(v) = simple.get("max_inflight") {
-            let max_inflight: usize = v.parse()?;
-            if max_inflight == 0 {
-                return Err("max_inflight must be greater than 0".into());
-            }
-            cfg.max_inflight = max_inflight;
-        }
-        if let Some(v) = simple.get("log_queries") {
-            cfg.log_queries =
-                parse_bool(v).map_err(|e| format!("invalid log_queries value '{v}': {e}"))?;
-        }
-        cfg.block_file = non_empty(simple.get("block_file"));
-        if let Some(v) = simple.get("block_response") {
-            cfg.block_response = if v.eq_ignore_ascii_case("nxdomain") {
-                BlockResponse::NxDomain
-            } else {
-                BlockResponse::Ip(v.parse()?)
-            };
-        }
-        if let Some(v) = simple.get("captive") {
-            cfg.captive = parse_bool(v).map_err(|e| format!("invalid captive value '{v}': {e}"))?;
-        }
-        if let Some(v) = simple.get("captive_ip") {
-            cfg.captive_ip = v.parse()?;
-        }
         if !upstream.is_empty() {
             cfg.upstream = upstream;
         }
@@ -232,8 +270,12 @@ impl Config {
     }
 }
 
-fn non_empty(value: Option<&String>) -> Option<String> {
-    value.filter(|v| !v.is_empty()).cloned()
+fn non_empty(value: &str) -> Option<String> {
+    if value.is_empty() {
+        None
+    } else {
+        Some(value.to_string())
+    }
 }
 
 /// Maximum allowed cache TTL (1 year) to avoid `Instant` overflow.
@@ -440,6 +482,7 @@ record=router.lan,A,192.168.4.1,60
     #[test]
     fn invalid_bool_fails_parse() {
         assert!(Config::parse("cache=treu\n").is_err());
+        assert!(Config::parse("cache=treu\ncache=true\n").is_err());
         assert!(Config::parse("captive=maybe\n").is_err());
         assert!(!Config::parse("cache=off\n").unwrap().cache);
     }

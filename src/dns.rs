@@ -5,6 +5,7 @@
 //! inspection. Parsing stays decoupled from config, leases, and upstreams.
 
 use std::net::Ipv4Addr;
+use std::time::{Duration, Instant};
 
 /// QTYPE A — IPv4 address record.
 pub const TYPE_A: u16 = 1;
@@ -20,6 +21,8 @@ pub const RCODE_SERVFAIL: u8 = 2;
 pub const RCODE_NXDOMAIN: u8 = 3;
 #[allow(dead_code)]
 pub const RCODE_NOTIMP: u8 = 4;
+/// Upper 8 bits of EDNS0 extended RCODE for BADVERS (full RCODE = 16).
+pub const EXT_RCODE_BADVERS: u8 = 1;
 
 /// Non-fatal DNS packet parse errors; malformed packets are logged/dropped.
 #[derive(Debug)]
@@ -311,12 +314,12 @@ struct OptRecord {
     dnssec_ok: bool,
 }
 
-/// Locate the EDNS0 OPT record in the Additional section.
+/// Locate the EDNS0 OPT record in the Additional section along with its byte span `[start, end)`.
 ///
 /// Returns `Ok(None)` when the packet parses cleanly without an OPT record,
-/// `Ok(Some(opt))` when a single valid root-owned OPT record is present,
+/// `Ok(Some((opt, start, end)))` when a single valid root-owned OPT record is present,
 /// and `Err(())` when any section is malformed or contains invalid/duplicate OPT records.
-fn parse_opt_record(buf: &[u8]) -> Result<Option<OptRecord>, ()> {
+fn find_opt_span(buf: &[u8]) -> Result<Option<(OptRecord, usize, usize)>, ()> {
     let header = parse_header(buf).map_err(|_| ())?;
     if header.arcount == 0 {
         return Ok(None);
@@ -330,7 +333,7 @@ fn parse_opt_record(buf: &[u8]) -> Result<Option<OptRecord>, ()> {
         }
         pos = end;
     }
-    let skip_rrs = header.ancount.saturating_add(header.nscount);
+    let skip_rrs = usize::from(header.ancount) + usize::from(header.nscount);
     for _ in 0..skip_rrs {
         let next = skip_name(buf, pos).ok_or(())?;
         let rdlen_start = next.checked_add(8).ok_or(())?;
@@ -364,16 +367,25 @@ fn parse_opt_record(buf: &[u8]) -> Result<Option<OptRecord>, ()> {
             if found.is_some() || next != name_start + 1 || buf[name_start] != 0 {
                 return Err(());
             }
-            found = Some(OptRecord {
-                payload_size: rclass,
-                ext_rcode,
-                version,
-                dnssec_ok,
-            });
+            found = Some((
+                OptRecord {
+                    payload_size: rclass,
+                    ext_rcode,
+                    version,
+                    dnssec_ok,
+                },
+                name_start,
+                end,
+            ));
         }
         pos = end;
     }
     Ok(found)
+}
+
+/// Locate the EDNS0 OPT record in the Additional section.
+fn parse_opt_record(buf: &[u8]) -> Result<Option<OptRecord>, ()> {
+    find_opt_span(buf).map(|found| found.map(|(opt, _, _)| opt))
 }
 
 /// Determine the maximum UDP response size for a query (512 without EDNS0,
@@ -382,6 +394,7 @@ pub fn udp_response_limit(buf: &[u8]) -> usize {
     parse_opt_record(buf)
         .ok()
         .flatten()
+        .filter(|opt| opt.version == 0)
         .map(|opt| (opt.payload_size as usize).clamp(MAX_UDP_STANDARD, MAX_UDP_EDNS))
         .unwrap_or(MAX_UDP_STANDARD)
 }
@@ -391,31 +404,62 @@ pub fn has_edns(buf: &[u8]) -> bool {
     matches!(parse_opt_record(buf), Ok(Some(opt)) if opt.version == 0)
 }
 
+/// Return true when `buf` carries a valid OPT record with an unsupported EDNS version (!= 0).
+pub fn has_unsupported_edns_version(buf: &[u8]) -> bool {
+    matches!(parse_opt_record(buf), Ok(Some(opt)) if opt.version != 0)
+}
+
 /// Return true when `buf` carries a valid EDNS0 (version 0) OPT record with DO=1.
 pub fn has_edns_do(buf: &[u8]) -> bool {
     matches!(parse_opt_record(buf), Ok(Some(opt)) if opt.version == 0 && opt.dnssec_ok)
 }
 
-/// Append a root-owned EDNS0 OPT record (version 0, no options) when `ARCOUNT == 0`.
-pub fn append_edns_opt(response: &mut Vec<u8>, payload_size: u16, ext_rcode: u8) {
+/// Return a cache-safe copy of `buf` without any trailing EDNS0 OPT record.
+///
+/// Returns `None` when the Additional/OPT section is malformed, carries a
+/// non-trailing OPT record (whose removal could invalidate compression offsets),
+/// or carries an OPT record with non-zero version or extended RCODE.
+pub fn strip_trailing_opt(buf: &[u8]) -> Option<Vec<u8>> {
+    match find_opt_span(buf).ok()? {
+        None => Some(buf.to_vec()),
+        Some((opt, start, end)) if end == buf.len() && opt.version == 0 && opt.ext_rcode == 0 => {
+            let mut out = buf[..start].to_vec();
+            let arcount = u16::from_be_bytes([out[10], out[11]]);
+            if arcount == 0 {
+                return None;
+            }
+            out[10..12].copy_from_slice(&(arcount - 1).to_be_bytes());
+            Some(out)
+        }
+        Some(_) => None,
+    }
+}
+
+/// Append a root-owned EDNS0 OPT record (version 0, no options) when no OPT record exists.
+pub fn append_edns_opt(response: &mut Vec<u8>, payload_size: u16, ext_rcode: u8, dnssec_ok: bool) {
     if response.len() < 12 || response.len() + 11 > usize::from(u16::MAX) {
         return;
     }
-    if u16::from_be_bytes([response[10], response[11]]) != 0 {
+    if !matches!(parse_opt_record(response), Ok(None)) {
         return;
     }
-    response[10..12].copy_from_slice(&1u16.to_be_bytes());
+    let arcount = u16::from_be_bytes([response[10], response[11]]);
+    if arcount == u16::MAX {
+        return;
+    }
+    response[10..12].copy_from_slice(&(arcount + 1).to_be_bytes());
     response.push(0); // root owner name
     response.extend_from_slice(&TYPE_OPT.to_be_bytes());
     response.extend_from_slice(&payload_size.to_be_bytes());
-    response.extend_from_slice(&[ext_rcode, 0, 0, 0]); // ext RCODE, version 0, flags 0
+    let flags_hi = if dnssec_ok { 0x80 } else { 0 };
+    response.extend_from_slice(&[ext_rcode, 0, flags_hi, 0]); // ext RCODE, version 0, flags
     response.extend_from_slice(&0u16.to_be_bytes()); // RDLENGTH 0
 }
 
 /// Echo a minimal EDNS0 OPT record on locally built responses to EDNS0 queries.
 pub fn maybe_append_edns_opt(query_bytes: &[u8], response: &mut Vec<u8>) {
     if has_edns(query_bytes) {
-        append_edns_opt(response, MAX_UDP_EDNS as u16, 0);
+        append_edns_opt(response, MAX_UDP_EDNS as u16, 0, false);
     }
 }
 
@@ -428,6 +472,64 @@ pub fn response_rcode(buf: &[u8]) -> Option<u16> {
     let opt = parse_opt_record(buf).ok()?;
     let high = opt.map_or(0, |o| u16::from(o.ext_rcode));
     Some((high << 4) | low)
+}
+
+/// Return remaining time until `deadline`, or `TimedOut` once it has elapsed.
+pub fn remaining_timeout(deadline: Instant, message: &'static str) -> std::io::Result<Duration> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, message));
+    }
+    Ok(remaining)
+}
+
+/// Wrapper enforcing a total deadline across multi-call `Read`/`Write` operations.
+pub struct DeadlineIo<'a, T> {
+    inner: &'a mut T,
+    deadline: Instant,
+    message: &'static str,
+    set_read_timeout: fn(&mut T, Duration) -> std::io::Result<()>,
+    set_write_timeout: fn(&mut T, Duration) -> std::io::Result<()>,
+}
+
+impl<'a, T> DeadlineIo<'a, T> {
+    pub fn new(
+        inner: &'a mut T,
+        deadline: Instant,
+        message: &'static str,
+        set_read_timeout: fn(&mut T, Duration) -> std::io::Result<()>,
+        set_write_timeout: fn(&mut T, Duration) -> std::io::Result<()>,
+    ) -> Self {
+        Self {
+            inner,
+            deadline,
+            message,
+            set_read_timeout,
+            set_write_timeout,
+        }
+    }
+}
+
+impl<T: std::io::Read> std::io::Read for DeadlineIo<'_, T> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let remaining = remaining_timeout(self.deadline, self.message)?;
+        (self.set_read_timeout)(self.inner, remaining)?;
+        self.inner.read(buf)
+    }
+}
+
+impl<T: std::io::Write> std::io::Write for DeadlineIo<'_, T> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let remaining = remaining_timeout(self.deadline, self.message)?;
+        (self.set_write_timeout)(self.inner, remaining)?;
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let remaining = remaining_timeout(self.deadline, self.message)?;
+        (self.set_write_timeout)(self.inner, remaining)?;
+        self.inner.flush()
+    }
 }
 
 /// Read a single length-prefixed DNS message over TCP (RFC 1035).
@@ -734,5 +836,81 @@ mod tests {
 
         let oversized = vec![0u8; usize::from(u16::MAX) + 1];
         assert!(write_tcp_frame(&mut Vec::new(), &oversized).is_err());
+    }
+
+    #[test]
+    fn edns_version_checked_in_udp_response_limit() {
+        let mut q = make_query("example.com", TYPE_A);
+        q[10..12].copy_from_slice(&1u16.to_be_bytes());
+        q.push(0);
+        q.extend_from_slice(&TYPE_OPT.to_be_bytes());
+        q.extend_from_slice(&4096u16.to_be_bytes());
+        q.extend_from_slice(&[0, 1, 0, 0]); // EDNS version 1
+        q.extend_from_slice(&0u16.to_be_bytes());
+        assert_eq!(udp_response_limit(&q), MAX_UDP_STANDARD);
+        assert!(has_unsupported_edns_version(&q));
+        assert!(!has_edns(&q));
+    }
+
+    #[test]
+    fn strip_trailing_opt_and_append_preserve_non_opt_additional() {
+        let plain = make_query("example.com", TYPE_A);
+        assert_eq!(strip_trailing_opt(&plain), Some(plain.clone()));
+
+        // Response with trailing OPT carrying options (e.g. cookie) is stripped cleanly.
+        let mut with_opt = plain.clone();
+        with_opt[2] = 0x81;
+        with_opt[3] = 0x80;
+        with_opt[10..12].copy_from_slice(&1u16.to_be_bytes());
+        with_opt.push(0);
+        with_opt.extend_from_slice(&TYPE_OPT.to_be_bytes());
+        with_opt.extend_from_slice(&1232u16.to_be_bytes());
+        with_opt.extend_from_slice(&[0, 0, 0x80, 0]); // DO=1
+        with_opt.extend_from_slice(&4u16.to_be_bytes());
+        with_opt.extend_from_slice(&[1, 2, 3, 4]); // arbitrary EDNS option bytes
+        let stripped = strip_trailing_opt(&with_opt).unwrap();
+        assert_eq!(u16::from_be_bytes([stripped[10], stripped[11]]), 0);
+        assert!(!has_edns(&stripped));
+        assert_eq!(stripped.len(), plain.len());
+
+        // Non-trailing OPT is rejected to avoid invalidating compression pointers.
+        let mut non_trailing = with_opt.clone();
+        non_trailing[10..12].copy_from_slice(&2u16.to_be_bytes());
+        non_trailing.push(0);
+        non_trailing.extend_from_slice(&16u16.to_be_bytes()); // TXT
+        non_trailing.extend_from_slice(&CLASS_IN.to_be_bytes());
+        non_trailing.extend_from_slice(&60u32.to_be_bytes());
+        non_trailing.extend_from_slice(&0u16.to_be_bytes());
+        assert_eq!(strip_trailing_opt(&non_trailing), None);
+
+        // append_edns_opt works when a non-OPT additional record already exists.
+        let mut with_extra = plain;
+        with_extra[10..12].copy_from_slice(&1u16.to_be_bytes());
+        with_extra.push(0);
+        with_extra.extend_from_slice(&16u16.to_be_bytes());
+        with_extra.extend_from_slice(&CLASS_IN.to_be_bytes());
+        with_extra.extend_from_slice(&60u32.to_be_bytes());
+        with_extra.extend_from_slice(&0u16.to_be_bytes());
+        append_edns_opt(&mut with_extra, MAX_UDP_EDNS as u16, 0, true);
+        assert_eq!(u16::from_be_bytes([with_extra[10], with_extra[11]]), 2);
+        assert!(has_edns_do(&with_extra));
+    }
+
+    #[test]
+    fn deadline_io_stops_when_deadline_elapsed() {
+        let elapsed = Instant::now() - Duration::from_millis(1);
+        let source = [0u8; 4];
+        let mut slice = source.as_slice();
+        let mut reader =
+            DeadlineIo::new(&mut slice, elapsed, "expired", |_, _| Ok(()), |_, _| Ok(()));
+        let mut buf = [0u8; 2];
+        let err = std::io::Read::read(&mut reader, &mut buf).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+
+        let mut sink = Vec::new();
+        let mut writer =
+            DeadlineIo::new(&mut sink, elapsed, "expired", |_, _| Ok(()), |_, _| Ok(()));
+        let err = std::io::Write::write(&mut writer, &[1, 2]).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
     }
 }

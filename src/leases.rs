@@ -36,7 +36,7 @@ pub fn parse(text: &str) -> HashMap<String, Lease> {
     let mut map = HashMap::new();
     for raw in text.lines() {
         let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') {
+        if line.is_empty() || line.starts_with('#') || line.contains('\u{FFFD}') {
             continue;
         }
         let fields: Vec<&str> = line.split_whitespace().collect();
@@ -136,5 +136,14 @@ aa:bb:cc:dd:ee:ff 192.168.4.10 badexp not-a-timestamp
         assert_eq!(map.len(), 1);
         assert_eq!(map.get("phone").unwrap().ip, Ipv4Addr::new(192, 168, 4, 20));
         assert_eq!(map.get("phone").unwrap().expires_at, 0);
+    }
+
+    #[test]
+    fn replacement_char_lines_skipped() {
+        let text = "aa:bb:cc:dd:ee:ff 192.168.4.10 bad\u{FFFD}host 0\n\
+                    11:22:33:44:55:66 192.168.4.20 good 0\n";
+        let map = parse(text);
+        assert_eq!(map.len(), 1);
+        assert!(map.contains_key("good"));
     }
 }

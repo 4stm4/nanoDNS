@@ -61,8 +61,8 @@ If `--config` is not passed, `/etc/nanodns/config` is used.
 If that default file is missing, built-in defaults apply (listen `0.0.0.0:5353`,
 zone `lan`, router `router`/`192.168.4.1`, upstream `1.1.1.1:53`).
 An explicitly passed missing `--config` file, read error, invalid config
-value, missing `--config` value, or unknown CLI flag exits with a non-zero
-status.
+value (invalid `record=` lines are logged and skipped), missing `--config`
+value, or unknown CLI flag exits with a non-zero status.
 
 > Development uses port **5353** because port 53 requires root.
 > Note that on systems running mDNS (`avahi-daemon`), port 5353 may already be
@@ -222,7 +222,7 @@ nanodns/
 nanoDNS listens on the configured address and port using both transports.
 It also forwards TCP queries and retries truncated UDP upstream replies over
 TCP. Set `upstream_file=/run/nanodhcp/eth0.dns` to use DHCP-provided resolvers
-(IP addresses or `ip:port`, one per line; hot-reloaded by mtime). The configured
+(IP addresses or `ip:port`, one per line; hot-reloaded when mtime or size changes). The configured
 `upstream` values are used when the file is missing or empty.
 
 ## License

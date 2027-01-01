@@ -30,6 +30,7 @@ pub fn run(config: Config) -> Result<(), Box<dyn std::error::Error>> {
     let tcp = TcpListener::bind(udp.local_addr()?)?;
     log_info!("nanodns: listening on {} (UDP and TCP)", udp.local_addr()?);
     let resolver = Arc::new(Resolver::new(config));
+    resolver.start_reload_thread();
     let tcp_resolver = Arc::clone(&resolver);
     // Keep independent limits so idle TCP clients cannot starve UDP.
     thread::Builder::new()
@@ -59,8 +60,15 @@ pub fn run(config: Config) -> Result<(), Box<dyn std::error::Error>> {
             continue;
         }
         let Ok(query) = dns::parse_query(bytes) else {
+            let response = dns::build_header_error_response(&header, dns::RCODE_FORMERR);
+            send_udp(&udp, &response, peer);
             continue;
         };
+        if dns::has_unsupported_edns_version(bytes) {
+            let response = badvers_response(&query);
+            send_udp(&udp, &response, peer);
+            continue;
+        }
         // Answer local, blocked, and cached queries inline so slow upstreams cannot starve them.
         if let Some(response) = resolver.resolve_local_or_cached(&query, bytes) {
             let response = truncate_udp_if_needed(&query, bytes, response);
@@ -94,6 +102,17 @@ fn send_udp(socket: &UdpSocket, response: &[u8], peer: std::net::SocketAddr) {
     if let Err(error) = socket.send_to(response, peer) {
         log_err!("DNS UDP send {peer}: {error}");
     }
+}
+
+fn badvers_response(query: &dns::Query) -> Vec<u8> {
+    let mut response = dns::build_error_response(query, dns::RCODE_NOERROR, false);
+    dns::append_edns_opt(
+        &mut response,
+        dns::MAX_UDP_EDNS as u16,
+        dns::EXT_RCODE_BADVERS,
+        false,
+    );
+    response
 }
 
 fn reply_overloaded(
@@ -135,19 +154,40 @@ fn accept_tcp(listener: TcpListener, resolver: Arc<Resolver>, limit: usize) {
 }
 
 fn serve_tcp(mut stream: TcpStream, resolver: &Resolver) -> io::Result<()> {
-    let deadline = Instant::now() + TCP_CONN_LIFETIME;
-    stream.set_write_timeout(Some(TCP_TIMEOUT))?;
+    let conn_deadline = Instant::now() + TCP_CONN_LIFETIME;
     loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        let remaining = conn_deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             break;
         }
-        stream.set_read_timeout(Some(remaining.min(TCP_TIMEOUT)))?;
-        let Ok(request) = dns::read_tcp_frame(&mut stream) else {
-            break;
+        let read_deadline = Instant::now() + remaining.min(TCP_TIMEOUT);
+        let request = {
+            let mut reader = dns::DeadlineIo::new(
+                &mut stream,
+                read_deadline,
+                "DNS TCP read deadline exceeded",
+                |s, d| s.set_read_timeout(Some(d)),
+                |s, d| s.set_write_timeout(Some(d)),
+            );
+            let Ok(request) = dns::read_tcp_frame(&mut reader) else {
+                break;
+            };
+            request
         };
         if let Some(response) = reply(resolver, &request, Transport::Tcp) {
-            dns::write_tcp_frame(&mut stream, &response)?;
+            let remaining = conn_deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let write_deadline = Instant::now() + remaining.min(TCP_TIMEOUT);
+            let mut writer = dns::DeadlineIo::new(
+                &mut stream,
+                write_deadline,
+                "DNS TCP write deadline exceeded",
+                |s, d| s.set_read_timeout(Some(d)),
+                |s, d| s.set_write_timeout(Some(d)),
+            );
+            dns::write_tcp_frame(&mut writer, &response)?;
         }
     }
     Ok(())
@@ -164,7 +204,7 @@ fn truncate_udp_if_needed(query: &dns::Query, query_bytes: &[u8], response: Vec<
         let mut truncated = dns::build_error_response(query, low_rcode, authoritative);
         truncated[2] |= 2;
         if ext_rcode != 0 || dns::has_edns(query_bytes) {
-            dns::append_edns_opt(&mut truncated, dns::MAX_UDP_EDNS as u16, ext_rcode);
+            dns::append_edns_opt(&mut truncated, dns::MAX_UDP_EDNS as u16, ext_rcode, false);
         }
         return truncated;
     }
@@ -182,7 +222,15 @@ fn reply(resolver: &Resolver, bytes: &[u8], transport: Transport) -> Option<Vec<
             dns::RCODE_FORMERR,
         ));
     }
-    let query = dns::parse_query(bytes).ok()?;
+    let Ok(query) = dns::parse_query(bytes) else {
+        return Some(dns::build_header_error_response(
+            &header,
+            dns::RCODE_FORMERR,
+        ));
+    };
+    if dns::has_unsupported_edns_version(bytes) {
+        return Some(badvers_response(&query));
+    }
     let response = resolver.resolve(&query, bytes, transport);
     if matches!(transport, Transport::Udp) {
         return Some(truncate_udp_if_needed(&query, bytes, response));
@@ -275,5 +323,28 @@ mod tests {
         let resp_zero = reply(&resolver, &zero_q, Transport::Udp).unwrap();
         assert_eq!(resp_zero[3] & 0x0F, dns::RCODE_FORMERR);
         assert_eq!(u16::from_be_bytes([resp_zero[4], resp_zero[5]]), 0);
+    }
+
+    #[test]
+    fn reply_returns_formerr_on_malformed_question_and_badvers_on_edns_v1() {
+        let resolver = Resolver::new(Config::default());
+        // QDCOUNT=1 with compression pointer in question name.
+        let malformed = [0, 7, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0xC0, 0x0C, 0, 1, 0, 1];
+        let resp = reply(&resolver, &malformed, Transport::Tcp).unwrap();
+        assert_eq!(resp[3] & 0x0F, dns::RCODE_FORMERR);
+        assert_eq!(u16::from_be_bytes([resp[4], resp[5]]), 0);
+
+        // EDNS version 1 must return BADVERS (extended RCODE 16).
+        let mut edns_v1 = vec![
+            0, 8, 1, 0, 0, 1, 0, 0, 0, 0, 0, 1, 6, b'r', b'o', b'u', b't', b'e', b'r', 3, b'l',
+            b'a', b'n', 0, 0, 1, 0, 1,
+        ];
+        edns_v1.push(0); // root owner
+        edns_v1.extend_from_slice(&41u16.to_be_bytes());
+        edns_v1.extend_from_slice(&1232u16.to_be_bytes());
+        edns_v1.extend_from_slice(&[0, 1, 0, 0]); // version 1
+        edns_v1.extend_from_slice(&0u16.to_be_bytes());
+        let badvers = reply(&resolver, &edns_v1, Transport::Udp).unwrap();
+        assert_eq!(dns::response_rcode(&badvers), Some(16));
     }
 }

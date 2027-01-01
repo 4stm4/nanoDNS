@@ -19,8 +19,9 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{ErrorKind, Read};
-use std::net::{Ipv4Addr, ToSocketAddrs};
-use std::sync::Mutex;
+use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::blocklist::{self, Blocklist};
@@ -34,6 +35,8 @@ use crate::leases::{self, Lease};
 const RELOAD_INTERVAL: Duration = Duration::from_secs(2);
 /// Cache lifetime for resolved hostname upstreams.
 const UPSTREAM_DNS_CACHE_TTL: Duration = Duration::from_secs(60);
+/// Backoff before retrying a failed hostname upstream lookup while serving stale addresses.
+const UPSTREAM_DNS_RETRY_BACKOFF: Duration = Duration::from_secs(5);
 
 /// File identity fingerprint used for hot-reload change detection.
 type FileStat = (SystemTime, u64);
@@ -63,9 +66,9 @@ fn read_file_with_stat(path: &str) -> std::io::Result<(String, FileStat)> {
     let mut file = File::open(path)?;
     let meta = file.metadata()?;
     let stat = (meta.modified()?, meta.len());
-    let mut text = String::new();
-    file.read_to_string(&mut text)?;
-    Ok((text, stat))
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok((String::from_utf8_lossy(&bytes).into_owned(), stat))
 }
 
 /// Load initial file state; record `last_stat` only when reading succeeds.
@@ -101,6 +104,7 @@ fn maybe_reload<T>(
     mutex: &Mutex<FileState<T>>,
     label: &str,
     clear_on_not_found: Option<fn() -> T>,
+    respect_interval: bool,
     parse_fn: fn(&str) -> T,
     on_reloaded: impl FnOnce(&str, &T),
 ) {
@@ -109,7 +113,8 @@ fn maybe_reload<T>(
         let Some(path) = state.path.clone() else {
             return;
         };
-        if state.in_progress || state.last_reload.elapsed() < RELOAD_INTERVAL {
+        if state.in_progress || (respect_interval && state.last_reload.elapsed() < RELOAD_INTERVAL)
+        {
             return;
         }
         state.last_reload = Instant::now();
@@ -125,9 +130,13 @@ fn maybe_reload<T>(
                 && last_stat.is_some()
                 && let Some(empty) = clear_on_not_found
             {
-                let mut state = mutex.lock().unwrap();
-                state.data = empty();
-                state.last_stat = None;
+                let old = {
+                    let mut state = mutex.lock().unwrap();
+                    let old = std::mem::replace(&mut state.data, empty());
+                    state.last_stat = None;
+                    old
+                };
+                drop(old);
                 log_err!("{label}: file {path} removed, clearing cached entries");
             }
             return;
@@ -144,17 +153,25 @@ fn maybe_reload<T>(
             }
             let new_data = parse_fn(&text);
             on_reloaded(&path, &new_data);
-            let mut state = mutex.lock().unwrap();
-            state.data = new_data;
-            state.last_stat = Some(stat);
+            let old = {
+                let mut state = mutex.lock().unwrap();
+                let old = std::mem::replace(&mut state.data, new_data);
+                state.last_stat = Some(stat);
+                old
+            };
+            drop(old);
         }
         Err(e) => {
             if e.kind() == ErrorKind::NotFound
                 && let Some(empty) = clear_on_not_found
             {
-                let mut state = mutex.lock().unwrap();
-                state.data = empty();
-                state.last_stat = None;
+                let old = {
+                    let mut state = mutex.lock().unwrap();
+                    let old = std::mem::replace(&mut state.data, empty());
+                    state.last_stat = None;
+                    old
+                };
+                drop(old);
                 log_err!("{label}: file {path} removed, clearing cached entries");
             } else {
                 log_err!("{label}: failed to reload {path}: {e} (keeping previous data)");
@@ -184,24 +201,28 @@ fn should_use_cache(query: &Query) -> bool {
     flags & 0x0100 != 0 && flags & 0x0010 == 0
 }
 
-/// Return whether an upstream reply is cacheable (QR=1, not truncated, non-referral,
-/// valid Additional/OPT section, and NOERROR/NXDOMAIN including EDNS0).
-fn should_cache_response(resp: &[u8]) -> bool {
+/// Prepare a cache-safe copy of an upstream reply (QR=1, not truncated, non-referral,
+/// NOERROR/NXDOMAIN, and valid/absent trailing EDNS0 OPT record).
+fn cacheable_response(resp: &[u8]) -> Option<Vec<u8>> {
     if resp.len() < 12 || resp[2] & 0x80 == 0 || resp[2] & 2 != 0 {
-        return false;
+        return None;
     }
     let aa = resp[2] & 0x04 != 0;
     let ra = resp[3] & 0x80 != 0;
     let ancount = u16::from_be_bytes([resp[6], resp[7]]);
     if !ra && !aa && ancount == 0 {
-        return false;
+        return None;
     }
-    matches!(
-        dns::response_rcode(resp),
-        Some(rcode)
-            if rcode == u16::from(dns::RCODE_NOERROR)
-                || rcode == u16::from(dns::RCODE_NXDOMAIN)
-    )
+    let rcode = dns::response_rcode(resp)?;
+    if rcode != u16::from(dns::RCODE_NOERROR) && rcode != u16::from(dns::RCODE_NXDOMAIN) {
+        return None;
+    }
+    dns::strip_trailing_opt(resp)
+}
+
+#[cfg(test)]
+fn should_cache_response(resp: &[u8]) -> bool {
+    cacheable_response(resp).is_some()
 }
 
 /// Echo an EDNS0 OPT record when the client sent an EDNS0 query.
@@ -212,7 +233,7 @@ fn finish_local(raw: &[u8], mut response: Vec<u8>) -> Vec<u8> {
 
 /// Cached resolved addresses for hostname-based upstreams.
 struct ResolvedUpstream {
-    addrs: Vec<String>,
+    addrs: Vec<SocketAddr>,
     expires_at: Instant,
 }
 
@@ -226,6 +247,7 @@ pub struct Resolver {
     cache: Mutex<Cache>,
     router_fqdn: String,
     domain_suffix: String,
+    background_reload: AtomicBool,
 }
 
 impl Resolver {
@@ -273,34 +295,116 @@ impl Resolver {
             cache,
             router_fqdn,
             domain_suffix,
+            background_reload: AtomicBool::new(false),
         }
     }
 
-    /// Check whether a domain is blocked (reloading the blocklist file if needed).
+    /// Start a background thread to hot-reload dynamic files off the UDP fast path.
+    pub fn start_reload_thread(self: &Arc<Self>) {
+        let has_files = self.config.lease_file.is_some()
+            || self.config.block_file.is_some()
+            || self.config.upstream_file.is_some();
+        if !has_files {
+            return;
+        }
+        let weak = Arc::downgrade(self);
+        match std::thread::Builder::new()
+            .name("dns-reload".into())
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(RELOAD_INTERVAL);
+                    let Some(resolver) = weak.upgrade() else {
+                        break;
+                    };
+                    resolver.reload_files(false);
+                }
+            }) {
+            Ok(_) => {
+                self.background_reload.store(true, Ordering::Release);
+            }
+            Err(e) => {
+                log_err!(
+                    "reload: failed to spawn background thread: {e} (falling back to inline reload)"
+                );
+            }
+        }
+    }
+
+    /// Reload all configured dynamic files (`leases`, `blocklist`, `upstream_file`).
+    fn reload_files(&self, respect_interval: bool) {
+        if self.config.lease_file.is_some() {
+            maybe_reload(
+                &self.leases,
+                "leases",
+                None,
+                respect_interval,
+                leases::parse,
+                |path, _| {
+                    log_info!("leases: reloaded {}", path);
+                },
+            );
+        }
+        if self.config.block_file.is_some() {
+            maybe_reload(
+                &self.blocklist,
+                "blocklist",
+                None,
+                respect_interval,
+                blocklist::parse,
+                |path, list| {
+                    log_info!("blocklist: reloaded {} ({} rules)", path, list.len());
+                },
+            );
+        }
+        if self.config.upstream_file.is_some() {
+            maybe_reload(
+                &self.upstreams,
+                "upstream",
+                Some(Vec::new),
+                respect_interval,
+                parse_upstreams,
+                |path, servers| {
+                    log_info!("upstream: reloaded {} ({} servers)", path, servers.len());
+                },
+            );
+        }
+    }
+
+    fn cache_enabled(&self) -> bool {
+        self.config.cache && self.config.cache_ttl > 0
+    }
+
+    /// Check whether a domain is blocked (reloading the blocklist file inline if no reload thread runs).
     fn is_blocked(&self, name: &str) -> bool {
-        maybe_reload(
-            &self.blocklist,
-            "blocklist",
-            None,
-            blocklist::parse,
-            |path, list| {
-                log_info!("blocklist: reloaded {} ({} rules)", path, list.len());
-            },
-        );
+        if !self.background_reload.load(Ordering::Acquire) {
+            maybe_reload(
+                &self.blocklist,
+                "blocklist",
+                None,
+                true,
+                blocklist::parse,
+                |path, list| {
+                    log_info!("blocklist: reloaded {} ({} rules)", path, list.len());
+                },
+            );
+        }
         self.blocklist.lock().unwrap().data.is_blocked(name)
     }
 
     /// Return active upstreams (`upstream_file` if non-empty, otherwise `config.upstream`).
     fn current_upstreams(&self) -> Vec<String> {
-        maybe_reload(
-            &self.upstreams,
-            "upstream",
-            Some(Vec::new),
-            parse_upstreams,
-            |path, servers| {
-                log_info!("upstream: reloaded {} ({} servers)", path, servers.len());
-            },
-        );
+        if !self.background_reload.load(Ordering::Acquire) {
+            maybe_reload(
+                &self.upstreams,
+                "upstream",
+                Some(Vec::new),
+                true,
+                parse_upstreams,
+                |path, servers| {
+                    log_info!("upstream: reloaded {} ({} servers)", path, servers.len());
+                },
+            );
+        }
         let guard = self.upstreams.lock().unwrap();
         if !guard.data.is_empty() {
             guard.data.clone()
@@ -309,13 +413,13 @@ impl Resolver {
         }
     }
 
-    /// Expand upstreams to numeric `SocketAddr` strings, caching hostname lookups.
-    fn resolve_upstreams(&self, upstreams: Vec<String>) -> Result<Vec<String>, std::io::Error> {
+    /// Expand upstreams to numeric `SocketAddr` values, caching hostname lookups.
+    fn resolve_upstreams(&self, upstreams: Vec<String>) -> Result<Vec<SocketAddr>, std::io::Error> {
         let mut resolved = Vec::with_capacity(upstreams.len());
         let mut last_err = None;
         for upstream in upstreams {
             if let Ok(Some(addr)) = config::parse_numeric_upstream(&upstream) {
-                resolved.push(addr);
+                resolved.push(addr.parse().map_err(std::io::Error::other)?);
                 continue;
             }
             let now = Instant::now();
@@ -326,15 +430,16 @@ impl Resolver {
             if let Some((addrs, expires_at)) = &cached
                 && *expires_at > now
             {
-                resolved.extend(addrs.iter().cloned());
+                resolved.extend_from_slice(addrs);
                 continue;
             }
             match upstream.to_socket_addrs() {
                 Ok(iter) => {
-                    let addrs: Vec<String> = iter.map(|a| a.to_string()).collect();
+                    let addrs: Vec<SocketAddr> = iter.collect();
                     if addrs.is_empty() {
                         if let Some((stale, _)) = cached {
-                            resolved.extend(stale);
+                            self.bump_stale_upstream(&upstream, stale.clone(), now);
+                            resolved.extend_from_slice(&stale);
                         } else {
                             last_err = Some(std::io::Error::new(
                                 ErrorKind::NotFound,
@@ -351,12 +456,13 @@ impl Resolver {
                                 },
                             );
                         }
-                        resolved.extend(addrs);
+                        resolved.extend_from_slice(&addrs);
                     }
                 }
                 Err(e) => {
                     if let Some((stale, _)) = cached {
-                        resolved.extend(stale);
+                        self.bump_stale_upstream(&upstream, stale.clone(), now);
+                        resolved.extend_from_slice(&stale);
                     } else {
                         last_err = Some(e);
                     }
@@ -369,6 +475,15 @@ impl Resolver {
             return Err(err);
         }
         Ok(resolved)
+    }
+
+    fn bump_stale_upstream(&self, upstream: &str, addrs: Vec<SocketAddr>, now: Instant) {
+        if let Some(expires_at) = now.checked_add(UPSTREAM_DNS_RETRY_BACKOFF) {
+            self.resolved_upstreams
+                .lock()
+                .unwrap()
+                .insert(upstream.to_string(), ResolvedUpstream { addrs, expires_at });
+        }
     }
 
     /// Return whether `name` belongs to the local zone (`domain` or `*.domain`).
@@ -390,9 +505,18 @@ impl Resolver {
         }
         // 4. Leases: hostname is the name with the ".domain" suffix stripped.
         if let Some(host) = name.strip_suffix(&self.domain_suffix) {
-            maybe_reload(&self.leases, "leases", None, leases::parse, |path, _| {
-                log_info!("leases: reloaded {}", path);
-            });
+            if !self.background_reload.load(Ordering::Acquire) {
+                maybe_reload(
+                    &self.leases,
+                    "leases",
+                    None,
+                    true,
+                    leases::parse,
+                    |path, _| {
+                        log_info!("leases: reloaded {}", path);
+                    },
+                );
+            }
             let store = self.leases.lock().unwrap();
             if let Some(lease) = store.data.get(host) {
                 let now = leases::unix_now();
@@ -494,9 +618,9 @@ impl Resolver {
             .unwrap_or_else(|| self.forward_or_servfail(query, raw, transport))
     }
 
-    /// Look up a cacheable query and rewrite ID and RD flags on hit.
+    /// Look up a cacheable query, rewrite ID/RD, and echo a bare OPT for EDNS0 clients.
     fn lookup_cache(&self, query: &Query, raw: &[u8]) -> Option<Vec<u8>> {
-        if !should_use_cache(query) {
+        if !self.cache_enabled() || !should_use_cache(query) {
             return None;
         }
         let name = query.question.name.as_str();
@@ -516,10 +640,30 @@ impl Resolver {
             let rd = ((query.header.flags >> 8) as u8) & 0x01;
             cached[2] = (cached[2] & !0x01) | rd;
         }
+        if dns::has_edns(raw) {
+            dns::append_edns_opt(&mut cached, dns::MAX_UDP_EDNS as u16, 0, dnssec_ok);
+        }
         if self.config.log_queries {
             log_info!("resolve: cache hit {}", name);
         }
         Some(cached)
+    }
+
+    fn maybe_cache_response(&self, query: &Query, raw: &[u8], resp: &[u8]) {
+        if !self.cache_enabled() || !should_use_cache(query) {
+            return;
+        }
+        let Some(cacheable) = cacheable_response(resp) else {
+            return;
+        };
+        let dnssec_ok = dns::has_edns_do(raw);
+        self.cache.lock().unwrap().put(
+            &query.question.name,
+            query.question.qtype,
+            query.question.qclass,
+            dnssec_ok,
+            cacheable,
+        );
     }
 
     /// Forward upstream and cache eligible responses; return SERVFAIL on failure.
@@ -532,16 +676,7 @@ impl Resolver {
             .and_then(|upstreams| forward::forward(raw, &upstreams, transport));
         match result {
             Ok(resp) => {
-                if should_use_cache(query) && should_cache_response(&resp) {
-                    let dnssec_ok = dns::has_edns_do(raw);
-                    self.cache.lock().unwrap().put(
-                        &query.question.name,
-                        query.question.qtype,
-                        query.question.qclass,
-                        dnssec_ok,
-                        resp.clone(),
-                    );
-                }
+                self.maybe_cache_response(query, raw, &resp);
                 resp
             }
             Err(e) => {
@@ -951,5 +1086,72 @@ mod tests {
             r.local_a("router.lan"),
             Some((Ipv4Addr::new(10, 0, 0, 1), 120))
         );
+    }
+
+    #[test]
+    fn cache_strips_upstream_opt_and_matches_client_edns() {
+        let mut cfg = base_config();
+        cfg.cache = true;
+        let r = Resolver::new(cfg);
+        let q = query("example.com", TYPE_A);
+
+        // Upstream reply with trailing OPT carrying arbitrary per-client option bytes.
+        let mut upstream_reply = vec![0u8; 12];
+        upstream_reply[2..4].copy_from_slice(&0x8180u16.to_be_bytes());
+        upstream_reply[10..12].copy_from_slice(&1u16.to_be_bytes());
+        upstream_reply.push(0);
+        upstream_reply.extend_from_slice(&41u16.to_be_bytes());
+        upstream_reply.extend_from_slice(&1232u16.to_be_bytes());
+        upstream_reply.extend_from_slice(&[0, 0, 0, 0]);
+        upstream_reply.extend_from_slice(&4u16.to_be_bytes());
+        upstream_reply.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+
+        r.maybe_cache_response(&q, &[], &upstream_reply);
+
+        // Non-EDNS0 client receives no OPT record.
+        let plain_hit = r.lookup_cache(&q, &[]).unwrap();
+        assert_eq!(u16::from_be_bytes([plain_hit[10], plain_hit[11]]), 0);
+        assert!(!dns::has_edns(&plain_hit));
+
+        // EDNS0 (DO=0) client receives a bare OPT record without leaked option bytes.
+        let mut edns_query = vec![0u8; 12];
+        edns_query[10..12].copy_from_slice(&1u16.to_be_bytes());
+        edns_query.push(0);
+        edns_query.extend_from_slice(&41u16.to_be_bytes());
+        edns_query.extend_from_slice(&1232u16.to_be_bytes());
+        edns_query.extend_from_slice(&[0, 0, 0, 0]);
+        edns_query.extend_from_slice(&0u16.to_be_bytes());
+        let edns_hit = r.lookup_cache(&q, &edns_query).unwrap();
+        assert_eq!(u16::from_be_bytes([edns_hit[10], edns_hit[11]]), 1);
+        assert!(dns::has_edns(&edns_hit));
+        assert!(!edns_hit.windows(4).any(|w| w == [0xDE, 0xAD, 0xBE, 0xEF]));
+    }
+
+    #[test]
+    fn reload_handles_invalid_utf8_and_forced_reload() {
+        let path = std::env::temp_dir().join(format!(
+            "nanodns-utf8-test-{}-{}.txt",
+            std::process::id(),
+            leases::unix_now()
+        ));
+        let _guard = TempFileGuard(path.clone());
+        std::fs::write(&path, b"bad\xffdomain.test\nads.example.com\n").unwrap();
+        let cfg = Config {
+            block_file: Some(path.to_string_lossy().into_owned()),
+            ..base_config()
+        };
+        let r = Resolver::new(cfg);
+        assert!(r.is_blocked("ads.example.com"));
+        assert_eq!(r.blocklist.lock().unwrap().data.len(), 1);
+
+        std::fs::write(&path, b"fresh.example.com\n").unwrap();
+        {
+            let mut state = r.blocklist.lock().unwrap();
+            if let Some((mtime, _)) = state.last_stat {
+                state.last_stat = Some((mtime, 999));
+            }
+        }
+        r.reload_files(false);
+        assert!(r.is_blocked("fresh.example.com"));
     }
 }

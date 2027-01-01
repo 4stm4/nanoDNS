@@ -57,7 +57,7 @@ pub fn parse(text: &str) -> Blocklist {
     let mut list = Blocklist::default();
     for raw in text.lines() {
         let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') {
+        if line.is_empty() || line.starts_with('#') || line.contains('\u{FFFD}') {
             continue;
         }
         let domain = line.trim_end_matches('.').to_ascii_lowercase();
@@ -118,6 +118,13 @@ mod tests {
     #[test]
     fn case_and_trailing_dot_normalized() {
         let list = parse("Ads.Example.COM.\n");
+        assert!(list.is_blocked("ads.example.com"));
+    }
+
+    #[test]
+    fn replacement_char_lines_skipped() {
+        let list = parse("bad\u{FFFD}.example\nads.example.com\n");
+        assert_eq!(list.len(), 1);
         assert!(list.is_blocked("ads.example.com"));
     }
 }
