@@ -12,13 +12,27 @@ use std::time::{Duration, Instant};
 /// Upper bound on a single cached response so large TCP answers cannot bloat memory.
 const MAX_CACHED_RESPONSE_BYTES: usize = 4096;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone)]
 struct CacheKey {
     name: String,
     qtype: u16,
     qclass: u16,
     dnssec_ok: bool,
     authentic_data: bool,
+}
+
+impl PartialEq for CacheKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.key_parts() == other.key_parts()
+    }
+}
+
+impl Eq for CacheKey {}
+
+impl Hash for CacheKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.key_parts().hash(state);
+    }
 }
 
 trait CacheKeyView {

@@ -216,8 +216,8 @@ fn should_use_cache(query: &Query) -> bool {
     flags & 0x0100 != 0 && flags & 0x0010 == 0
 }
 
-/// Prepare a cache-safe copy of an upstream reply (QR=1, not truncated, non-referral,
-/// NOERROR/NXDOMAIN, and valid/absent trailing EDNS0 OPT record).
+/// Prepare a cache-safe copy of an upstream reply in a single pass (QR=1, not truncated,
+/// non-referral, NOERROR/NXDOMAIN, and valid/absent trailing EDNS0 OPT record).
 fn cacheable_response(resp: &[u8]) -> Option<Vec<u8>> {
     if resp.len() < 12 || resp[2] & 0x80 == 0 || resp[2] & 2 != 0 {
         return None;
@@ -228,11 +228,11 @@ fn cacheable_response(resp: &[u8]) -> Option<Vec<u8>> {
     if !ra && !aa && ancount == 0 {
         return None;
     }
-    let rcode = dns::response_rcode(resp)?;
+    let (rcode, stripped) = dns::strip_trailing_opt_with_rcode(resp)?;
     if rcode != u16::from(dns::RCODE_NOERROR) && rcode != u16::from(dns::RCODE_NXDOMAIN) {
         return None;
     }
-    dns::strip_trailing_opt(resp)
+    Some(stripped)
 }
 
 #[cfg(test)]
@@ -482,8 +482,13 @@ impl Resolver {
         }
     }
 
-    /// Resolve a single upstream to numeric `SocketAddr` values with single-flight caching.
-    fn resolve_upstream(&self, upstream: &str) -> Result<Vec<SocketAddr>, std::io::Error> {
+    /// Resolve a single upstream to numeric `SocketAddr` values with single-flight caching
+    /// bounded by `deadline` for waiting callers.
+    fn resolve_upstream(
+        &self,
+        upstream: &str,
+        deadline: Instant,
+    ) -> Result<Vec<SocketAddr>, std::io::Error> {
         if let Ok(Some(addr)) = config::parse_numeric_upstream(upstream) {
             return Ok(vec![addr.parse().map_err(std::io::Error::other)?]);
         }
@@ -505,7 +510,22 @@ impl Resolver {
                         return Ok(addrs.clone());
                     }
                     Some(HostLookupState::InFlight { stale: None }) => {
-                        map = self.resolved_upstreams.ready.wait(map).unwrap();
+                        let remaining = dns::remaining_timeout(
+                            deadline,
+                            "upstream DNS lookup deadline exceeded",
+                        )?;
+                        let (next_map, wait_result) = self
+                            .resolved_upstreams
+                            .ready
+                            .wait_timeout(map, remaining)
+                            .unwrap();
+                        map = next_map;
+                        if wait_result.timed_out() {
+                            return Err(std::io::Error::new(
+                                ErrorKind::TimedOut,
+                                "upstream DNS lookup deadline exceeded",
+                            ));
+                        }
                     }
                     _ => {
                         let stale = match map.remove(upstream) {
@@ -737,29 +757,37 @@ impl Resolver {
         if !self.cache_enabled() || !should_use_cache(query) {
             return None;
         }
+        let (query_has_edns, dnssec_ok, has_ecs) = match dns::inspect_opt(raw) {
+            dns::OptStatus::Version0 {
+                dnssec_ok, has_ecs, ..
+            } => (true, dnssec_ok, has_ecs),
+            _ => (false, false, false),
+        };
+        if has_ecs {
+            return None;
+        }
         let name = query.question.name.as_str();
         let qtype = query.question.qtype;
         let qclass = query.question.qclass;
-        let dnssec_ok = dns::has_edns_do(raw);
         let authentic_data = query.header.flags & 0x0020 != 0;
         let mut cached =
             self.cache
                 .lock()
                 .unwrap()
                 .get(name, qtype, qclass, dnssec_ok, authentic_data)?;
-        // Rewrite DNS transaction ID, RD bit, and question casing to match the current query.
+        // Rewrite DNS transaction ID, RD bit, AD bit (RFC 6840 §5.7), and question casing.
         if cached.len() >= 4 {
             let id = query.header.id.to_be_bytes();
             cached[0] = id[0];
             cached[1] = id[1];
             let rd = ((query.header.flags >> 8) as u8) & 0x01;
             cached[2] = (cached[2] & !0x01) | rd;
-            if !authentic_data {
+            if !authentic_data && !dnssec_ok {
                 cached[3] &= !0x20;
             }
         }
         dns::rewrite_question_name(&mut cached, raw);
-        if dns::has_edns(raw) {
+        if query_has_edns {
             dns::append_edns_opt(&mut cached, dns::MAX_UDP_EDNS as u16, 0, dnssec_ok);
         }
         if self.config.log_queries {
@@ -772,10 +800,18 @@ impl Resolver {
         if !self.cache_enabled() || !should_use_cache(query) {
             return;
         }
+        let (dnssec_ok, has_ecs) = match dns::inspect_opt(raw) {
+            dns::OptStatus::Version0 {
+                dnssec_ok, has_ecs, ..
+            } => (dnssec_ok, has_ecs),
+            _ => (false, false),
+        };
+        if has_ecs {
+            return;
+        }
         let Some(cacheable) = cacheable_response(resp) else {
             return;
         };
-        let dnssec_ok = dns::has_edns_do(raw);
         let authentic_data = query.header.flags & 0x0020 != 0;
         self.cache.lock().unwrap().put(
             &query.question.name,
@@ -792,9 +828,10 @@ impl Resolver {
     /// Network I/O runs with no locks held; the cache mutex is only acquired for insertion.
     pub fn forward_or_servfail(&self, query: &Query, raw: &[u8], transport: Transport) -> Vec<u8> {
         let raw_upstreams = self.current_upstreams();
-        let result = forward::forward_with_resolver(raw, &raw_upstreams, transport, |upstream| {
-            self.resolve_upstream(upstream)
-        });
+        let result =
+            forward::forward_with_resolver(raw, &raw_upstreams, transport, |upstream, deadline| {
+                self.resolve_upstream(upstream, deadline)
+            });
         match result {
             Ok(resp) => {
                 self.maybe_cache_response(query, raw, &resp);
@@ -1308,6 +1345,25 @@ mod tests {
         let mut q_ad = query("example.com", TYPE_A);
         q_ad.header.flags = 0x0120; // RD=1, AD=1
         assert!(r.lookup_cache(&q_ad, &raw_lower).is_none());
+
+        // For DO=1, AD=0 queries, preserve AD=1 from the cached upstream response (RFC 6840 §5.7).
+        let mut raw_do = raw_lower.clone();
+        raw_do[10..12].copy_from_slice(&1u16.to_be_bytes());
+        raw_do.push(0);
+        raw_do.extend_from_slice(&41u16.to_be_bytes());
+        raw_do.extend_from_slice(&1232u16.to_be_bytes());
+        raw_do.extend_from_slice(&[0, 0, 0x80, 0]); // DO=1
+        raw_do.extend_from_slice(&0u16.to_be_bytes());
+        let mut reply_do = reply_mixed.clone();
+        reply_do[10..12].copy_from_slice(&1u16.to_be_bytes());
+        reply_do.push(0);
+        reply_do.extend_from_slice(&41u16.to_be_bytes());
+        reply_do.extend_from_slice(&1232u16.to_be_bytes());
+        reply_do.extend_from_slice(&[0, 0, 0x80, 0]);
+        reply_do.extend_from_slice(&0u16.to_be_bytes());
+        r.maybe_cache_response(&q, &raw_do, &reply_do);
+        let hit_do = r.lookup_cache(&q, &raw_do).unwrap();
+        assert_eq!(hit_do[3] & 0x20, 0x20);
     }
 
     #[test]
@@ -1320,9 +1376,59 @@ mod tests {
                 stale: Some(vec![stale_addr]),
             },
         );
+        let deadline = Instant::now() + Duration::from_secs(4);
         assert_eq!(
-            r.resolve_upstream("dns.example:53").unwrap(),
+            r.resolve_upstream("dns.example:53", deadline).unwrap(),
             vec![stale_addr]
         );
+    }
+
+    #[test]
+    fn resolve_upstream_wait_respects_deadline_when_no_stale() {
+        let r = Resolver::new(base_config());
+        r.resolved_upstreams.entries.lock().unwrap().insert(
+            "slow.example:53".to_string(),
+            HostLookupState::InFlight { stale: None },
+        );
+        let deadline = Instant::now() + Duration::from_millis(20);
+        let err = r.resolve_upstream("slow.example:53", deadline).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn cache_bypasses_ecs_queries_but_allows_cookie_option() {
+        let mut cfg = base_config();
+        cfg.cache = true;
+        let r = Resolver::new(cfg);
+        let q = query("example.com", TYPE_A);
+
+        let build_edns_query = |opt_code: u16, opt_data: &[u8]| {
+            let mut buf = vec![0u8; 12];
+            buf[2..4].copy_from_slice(&0x0100u16.to_be_bytes());
+            buf[10..12].copy_from_slice(&1u16.to_be_bytes());
+            buf.push(0); // root owner
+            buf.extend_from_slice(&41u16.to_be_bytes());
+            buf.extend_from_slice(&1232u16.to_be_bytes());
+            buf.extend_from_slice(&[0, 0, 0, 0]);
+            buf.extend_from_slice(&((4 + opt_data.len()) as u16).to_be_bytes());
+            buf.extend_from_slice(&opt_code.to_be_bytes());
+            buf.extend_from_slice(&(opt_data.len() as u16).to_be_bytes());
+            buf.extend_from_slice(opt_data);
+            buf
+        };
+
+        let mut reply = vec![0u8; 12];
+        reply[2..4].copy_from_slice(&0x8180u16.to_be_bytes());
+
+        // ECS (option 8) must neither populate nor hit the shared cache.
+        let ecs_query = build_edns_query(8, &[0, 1, 24, 0, 192, 0, 2]);
+        r.maybe_cache_response(&q, &ecs_query, &reply);
+        assert!(r.lookup_cache(&q, &[]).is_none());
+
+        // DNS Cookie (option 10) still populates and hits the cache (stripped of OPT).
+        let cookie_query = build_edns_query(10, &[1, 2, 3, 4, 5, 6, 7, 8]);
+        r.maybe_cache_response(&q, &cookie_query, &reply);
+        assert!(r.lookup_cache(&q, &cookie_query).is_some());
+        assert!(r.lookup_cache(&q, &ecs_query).is_none());
     }
 }

@@ -81,6 +81,7 @@ fn finish_udp_exchange(
     if reply[2] & FLAG_TC != 0
         && let Ok(tcp_reply) = send_tcp(packet)
         && validate_reply(packet, &tcp_reply).is_ok()
+        && dns::response_rcode(&tcp_reply).is_some()
     {
         return Ok(tcp_reply);
     }
@@ -111,7 +112,7 @@ fn exchange_with_fns(
 
 struct FailoverState {
     last: io::Error,
-    truncated_fallback: Option<Vec<u8>>,
+    truncated_fallback: Option<(Vec<u8>, bool)>,
     servfail_fallback: Option<Vec<u8>>,
 }
 
@@ -132,9 +133,15 @@ impl FailoverState {
             );
             return None;
         };
-        if matches!(transport, Transport::Udp) && response.len() >= 3 && response[2] & FLAG_TC != 0
-        {
-            self.truncated_fallback.get_or_insert(response);
+        if matches!(transport, Transport::Udp) && response[2] & FLAG_TC != 0 {
+            let is_servfail = rcode == u16::from(dns::RCODE_SERVFAIL);
+            match &self.truncated_fallback {
+                None => self.truncated_fallback = Some((response, is_servfail)),
+                Some((_, true)) if !is_servfail => {
+                    self.truncated_fallback = Some((response, false));
+                }
+                Some(_) => {}
+            }
             return None;
         }
         if rcode == u16::from(dns::RCODE_SERVFAIL) {
@@ -146,6 +153,7 @@ impl FailoverState {
 
     fn finish(self) -> io::Result<Vec<u8>> {
         self.truncated_fallback
+            .map(|(response, _)| response)
             .or(self.servfail_fallback)
             .ok_or(self.last)
     }
@@ -176,7 +184,7 @@ pub fn forward_with_resolver(
     packet: &[u8],
     upstreams: &[String],
     transport: Transport,
-    mut resolve_one: impl FnMut(&str) -> io::Result<Vec<SocketAddr>>,
+    mut resolve_one: impl FnMut(&str, Instant) -> io::Result<Vec<SocketAddr>>,
 ) -> io::Result<Vec<u8>> {
     let total_deadline = Instant::now() + MAX_FORWARD_TIMEOUT;
     let mut state = FailoverState::new();
@@ -188,7 +196,7 @@ pub fn forward_with_resolver(
             );
             break;
         }
-        let addrs = match resolve_one(upstream) {
+        let addrs = match resolve_one(upstream, total_deadline) {
             Ok(addrs) if !addrs.is_empty() => addrs,
             Ok(_) => {
                 state.last = io::Error::new(
@@ -350,6 +358,21 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fallback_bad_tcp, truncated);
+
+        // A TCP reply with a malformed Additional section must not replace a valid TC=1 reply.
+        let qreq = query_packet(0x1234, 0x0100, "example.com", dns::TYPE_A, dns::CLASS_IN);
+        let qtrunc = query_packet(0x1234, 0x8380, "example.com", dns::TYPE_A, dns::CLASS_IN);
+        let mut bad_ar_tcp =
+            query_packet(0x1234, 0x8180, "example.com", dns::TYPE_A, dns::CLASS_IN);
+        bad_ar_tcp[10..12].copy_from_slice(&1u16.to_be_bytes());
+        let fallback_bad_ar = exchange_with_fns(
+            &qreq,
+            Transport::Udp,
+            |_| Ok(qtrunc.clone()),
+            |_| Ok(bad_ar_tcp),
+        )
+        .unwrap();
+        assert_eq!(fallback_bad_ar, qtrunc);
     }
 
     #[test]
@@ -497,6 +520,18 @@ mod tests {
         })
         .unwrap();
         assert_eq!(fallback_sf, servfail);
+
+        // Prefer a truncated NOERROR reply over an earlier truncated SERVFAIL reply.
+        let truncated_sf = packet(0x1234, 0x8382); // QR=1, TC=1, SERVFAIL
+        let preferred = forward_with_fn(&req, &upstreams, Transport::Udp, |_, addr, _| {
+            if addr == upstreams[0] {
+                Ok(truncated_sf.clone())
+            } else {
+                Ok(truncated.clone())
+            }
+        })
+        .unwrap();
+        assert_eq!(preferred, truncated);
     }
 
     #[test]
@@ -532,7 +567,8 @@ mod tests {
         let req = packet(0x1234, 0x0100);
         let upstreams = vec!["1.1.1.1:53".to_string(), "never.invalid:53".to_string()];
         let mut calls = Vec::new();
-        let err = forward_with_resolver(&req, &upstreams, Transport::Tcp, |u| {
+        let err = forward_with_resolver(&req, &upstreams, Transport::Tcp, |u, deadline| {
+            assert!(deadline > Instant::now());
             calls.push(u.to_string());
             Err(io::Error::new(io::ErrorKind::NotFound, "offline"))
         })

@@ -38,7 +38,7 @@ pub fn run(config: Config) -> Result<(), Box<dyn std::error::Error>> {
         .spawn(move || accept_tcp(tcp, tcp_resolver, max_inflight))?;
 
     let inflight = Arc::new(AtomicUsize::new(0));
-    let mut buffer = [0; dns::MAX_UDP_EDNS];
+    let mut buffer = [0; dns::MAX_UDP_EDNS + 1];
     loop {
         let (length, peer) = match udp.recv_from(&mut buffer) {
             Ok(received) => received,
@@ -55,7 +55,7 @@ pub fn run(config: Config) -> Result<(), Box<dyn std::error::Error>> {
         if !header.is_query() || header.opcode() != 0 {
             continue;
         }
-        if header.qdcount != 1 {
+        if length > dns::MAX_UDP_EDNS || header.qdcount != 1 {
             let response = dns::build_header_error_response(&header, dns::RCODE_FORMERR);
             send_udp(&udp, &response, peer);
             continue;
@@ -203,7 +203,8 @@ fn serve_tcp(mut stream: TcpStream, resolver: &Resolver) -> io::Result<()> {
 }
 
 fn truncate_udp_if_needed(query: &dns::Query, query_bytes: &[u8], response: Vec<u8>) -> Vec<u8> {
-    let limit = dns::udp_response_limit(query_bytes);
+    let opt_status = dns::inspect_opt(query_bytes);
+    let limit = dns::opt_udp_limit(opt_status);
     if response.len() > limit {
         // Clients can retry over TCP. Do not cut a resource record in the middle.
         let full_rcode = dns::response_rcode(&response).unwrap_or_else(|| {
@@ -216,8 +217,11 @@ fn truncate_udp_if_needed(query: &dns::Query, query_bytes: &[u8], response: Vec<
         let authoritative = response.get(2).is_some_and(|b| b & 0x04 != 0);
         let mut truncated = dns::build_error_response(query, low_rcode, authoritative);
         truncated[2] |= 2;
-        if ext_rcode != 0 || dns::has_edns(query_bytes) {
-            let dnssec_ok = dns::has_edns_do(query_bytes);
+        let (query_has_edns, dnssec_ok) = match opt_status {
+            dns::OptStatus::Version0 { dnssec_ok, .. } => (true, dnssec_ok),
+            _ => (false, false),
+        };
+        if ext_rcode != 0 || query_has_edns {
             dns::append_edns_opt(
                 &mut truncated,
                 dns::MAX_UDP_EDNS as u16,

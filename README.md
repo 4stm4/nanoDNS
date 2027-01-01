@@ -128,7 +128,7 @@ phone.lan  -> 192.168.4.23
 laptop.lan -> 192.168.4.42
 ```
 
-The lease file is **hot-reloaded** when its mtime or size changes (checked at
+The lease file is **hot-reloaded** when its mtime, size, or inode (on Unix) changes (checked at
 most once every 2 seconds), so clients that join after startup are picked up
 without a restart. `expiry` is a unix timestamp; expired leases are not resolved
 (`expiry == 0` means it never expires). Response TTL for expiring leases is
@@ -153,7 +153,7 @@ Blocked names are answered with `block_response` (a sinkhole IP such as `0.0.0.0
 or `NXDOMAIN`) and are never forwarded or cached. Local records always win over
 the blocklist, so you cannot accidentally block your own services.
 
-The block file is **hot-reloaded** when its mtime or size changes (checked at
+The block file is **hot-reloaded** when its mtime, size, or inode (on Unix) changes (checked at
 most once every 2 seconds), so an external updater can refresh the list without
 a restart.
 Large lists (~150k domains) are kept in a hash set for O(1) lookups. Note that
@@ -222,7 +222,7 @@ nanodns/
 nanoDNS listens on the configured address and port using both transports.
 It also forwards TCP queries and retries truncated UDP upstream replies over
 TCP. Set `upstream_file=/run/nanodhcp/eth0.dns` to use DHCP-provided resolvers
-(IP addresses or `ip:port`, one per line; hot-reloaded when mtime or size changes). The configured
+(IP addresses or `ip:port`, one per line; hot-reloaded when mtime, size, or inode on Unix changes). The configured
 `upstream` values are used when the file is missing or empty.
 
 ## License

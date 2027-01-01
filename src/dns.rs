@@ -279,9 +279,10 @@ pub const MAX_UDP_STANDARD: usize = 512;
 /// Upper bound on UDP responses served by nanodns.
 pub const MAX_UDP_EDNS: usize = 4096;
 
-/// Skip over a domain name starting at `pos` (supporting compression pointers).
+/// Skip over a domain name starting at `pos` (supporting backward compression pointers).
 /// Returns the offset immediately after the name.
 fn skip_name(buf: &[u8], mut pos: usize) -> Option<usize> {
+    let name_start = pos;
     let mut jumped = 0usize;
     loop {
         let len = *buf.get(pos)? as usize;
@@ -289,8 +290,13 @@ fn skip_name(buf: &[u8], mut pos: usize) -> Option<usize> {
             return Some(pos + 1);
         }
         if len & 0xC0 == 0xC0 {
-            // A compression pointer occupies 2 bytes and terminates the name.
-            buf.get(pos + 1)?;
+            // A compression pointer occupies 2 bytes, terminates the name,
+            // and must refer strictly backward inside the message header/body.
+            let lo = *buf.get(pos + 1)? as usize;
+            let target = ((len & 0x3F) << 8) | lo;
+            if target < 12 || target >= name_start {
+                return None;
+            }
             return Some(pos + 2);
         }
         if len & 0xC0 != 0 || len > 63 {
@@ -305,6 +311,9 @@ fn skip_name(buf: &[u8], mut pos: usize) -> Option<usize> {
     }
 }
 
+/// EDNS0 option code for Client Subnet (RFC 7871).
+const EDNS_OPT_ECS: u16 = 8;
+
 /// Parsed EDNS0 OPT record fields.
 #[derive(Debug, Clone, Copy)]
 struct OptRecord {
@@ -312,6 +321,24 @@ struct OptRecord {
     ext_rcode: u8,
     version: u8,
     dnssec_ok: bool,
+    has_ecs: bool,
+}
+
+/// Return true when an OPT RDATA slice contains a well-formed EDNS Client Subnet option.
+fn opt_rdata_has_ecs(mut rdata: &[u8]) -> bool {
+    while rdata.len() >= 4 {
+        let code = u16::from_be_bytes([rdata[0], rdata[1]]);
+        let len = u16::from_be_bytes([rdata[2], rdata[3]]) as usize;
+        rdata = &rdata[4..];
+        if len > rdata.len() {
+            return false;
+        }
+        if code == EDNS_OPT_ECS {
+            return true;
+        }
+        rdata = &rdata[len..];
+    }
+    false
 }
 
 /// Result of inspecting the Additional section for an EDNS0 OPT record.
@@ -320,7 +347,11 @@ pub enum OptStatus {
     /// No OPT record and the Additional section is well-formed (or empty).
     Absent,
     /// A single valid root-owned EDNS version 0 OPT record.
-    Version0 { payload_size: u16, dnssec_ok: bool },
+    Version0 {
+        payload_size: u16,
+        dnssec_ok: bool,
+        has_ecs: bool,
+    },
     /// A single valid root-owned OPT record with version != 0.
     UnsupportedVersion,
     /// Truncated Additional/OPT section, non-root OPT owner name, or duplicate OPT records.
@@ -390,6 +421,7 @@ fn walk_opt_span(buf: &[u8]) -> Result<(Option<OptSpan>, usize), ()> {
                     ext_rcode,
                     version,
                     dnssec_ok,
+                    has_ecs: opt_rdata_has_ecs(&buf[fixed_end..end]),
                 },
                 start: name_start,
                 end,
@@ -397,17 +429,16 @@ fn walk_opt_span(buf: &[u8]) -> Result<(Option<OptSpan>, usize), ()> {
         }
         pos = end;
     }
+    if pos != buf.len() {
+        return Err(());
+    }
     Ok((found, pos))
 }
 
 /// Locate the EDNS0 OPT record in the Additional section along with its byte span `[start, end)`.
 ///
-/// Fast-paths `ARCOUNT == 0` as `Ok(None)`.
+/// Validates all sections and ensures no trailing bytes follow the last section.
 fn find_opt_span(buf: &[u8]) -> Result<Option<OptSpan>, ()> {
-    let header = parse_header(buf).map_err(|_| ())?;
-    if header.arcount == 0 {
-        return Ok(None);
-    }
     walk_opt_span(buf).map(|(opt, _)| opt)
 }
 
@@ -418,6 +449,7 @@ pub fn inspect_opt(buf: &[u8]) -> OptStatus {
         Ok(Some(span)) if span.opt.version == 0 => OptStatus::Version0 {
             payload_size: span.opt.payload_size,
             dnssec_ok: span.opt.dnssec_ok,
+            has_ecs: span.opt.has_ecs,
         },
         Ok(Some(_)) => OptStatus::UnsupportedVersion,
         Err(()) => OptStatus::Malformed,
@@ -429,15 +461,21 @@ fn parse_opt_record(buf: &[u8]) -> Result<Option<OptRecord>, ()> {
     find_opt_span(buf).map(|found| found.map(|span| span.opt))
 }
 
-/// Determine the maximum UDP response size for a query (512 without EDNS0,
-/// otherwise the OPT payload size clamped to `[512, 4096]`).
-pub fn udp_response_limit(buf: &[u8]) -> usize {
-    match inspect_opt(buf) {
+/// Compute the UDP response size limit from an already-inspected OPT status.
+pub fn opt_udp_limit(status: OptStatus) -> usize {
+    match status {
         OptStatus::Version0 { payload_size, .. } => {
             (payload_size as usize).clamp(MAX_UDP_STANDARD, MAX_UDP_EDNS)
         }
         _ => MAX_UDP_STANDARD,
     }
+}
+
+/// Determine the maximum UDP response size for a query (512 without EDNS0,
+/// otherwise the OPT payload size clamped to `[512, 4096]`).
+#[cfg(test)]
+pub fn udp_response_limit(buf: &[u8]) -> usize {
+    opt_udp_limit(inspect_opt(buf))
 }
 
 /// Return true when `buf` carries a valid EDNS0 (version 0) OPT record.
@@ -452,6 +490,7 @@ pub fn has_unsupported_edns_version(buf: &[u8]) -> bool {
 }
 
 /// Return true when `buf` carries a valid EDNS0 (version 0) OPT record with DO=1.
+#[cfg(test)]
 pub fn has_edns_do(buf: &[u8]) -> bool {
     matches!(
         inspect_opt(buf),
@@ -504,19 +543,21 @@ pub fn rewrite_question_name(response: &mut [u8], query: &[u8]) {
     response[12..pos].copy_from_slice(&query[12..pos]);
 }
 
-/// Return a cache-safe copy of `buf` without any trailing EDNS0 OPT record.
+/// Validate `buf` in a single pass, returning its full RCODE and a cache-safe copy without any
+/// trailing EDNS0 OPT record.
 ///
 /// Returns `None` when the message has trailing bytes past the last section,
-/// the Additional/OPT section is malformed, carries a non-trailing OPT record
+/// any section or OPT record is malformed, carries a non-trailing OPT record
 /// (whose removal could invalidate compression offsets), or carries an OPT record
 /// with non-zero version or extended RCODE.
-pub fn strip_trailing_opt(buf: &[u8]) -> Option<Vec<u8>> {
-    let (found, msg_end) = walk_opt_span(buf).ok()?;
-    if msg_end != buf.len() {
-        return None;
-    }
-    match found {
-        None => Some(buf.to_vec()),
+pub fn strip_trailing_opt_with_rcode(buf: &[u8]) -> Option<(u16, Vec<u8>)> {
+    let (found, _) = walk_opt_span(buf).ok()?;
+    let header = parse_header(buf).ok()?;
+    let low = header.flags & 0x000F;
+    let high = found.map_or(0, |span| u16::from(span.opt.ext_rcode));
+    let rcode = (high << 4) | low;
+    let stripped = match found {
+        None => buf.to_vec(),
         Some(span) if span.end == buf.len() && span.opt.version == 0 && span.opt.ext_rcode == 0 => {
             let mut out = buf[..span.start].to_vec();
             let arcount = u16::from_be_bytes([out[10], out[11]]);
@@ -524,10 +565,16 @@ pub fn strip_trailing_opt(buf: &[u8]) -> Option<Vec<u8>> {
                 return None;
             }
             out[10..12].copy_from_slice(&(arcount - 1).to_be_bytes());
-            Some(out)
+            out
         }
-        Some(_) => None,
-    }
+        Some(_) => return None,
+    };
+    Some((rcode, stripped))
+}
+
+#[cfg(test)]
+pub fn strip_trailing_opt(buf: &[u8]) -> Option<Vec<u8>> {
+    strip_trailing_opt_with_rcode(buf).map(|(_, out)| out)
 }
 
 /// Append a root-owned EDNS0 OPT record (version 0, no options) when no OPT record exists.
@@ -1016,6 +1063,49 @@ mod tests {
         with_garbage[3] = 0x80;
         with_garbage.extend_from_slice(&[0xDE, 0xAD]);
         assert_eq!(strip_trailing_opt(&with_garbage), None);
+        assert_eq!(inspect_opt(&with_garbage), OptStatus::Malformed);
+        assert_eq!(response_rcode(&with_garbage), None);
+    }
+
+    #[test]
+    fn inspect_opt_rejects_truncated_answer_and_bad_compression_pointer() {
+        let mut bad_ancount = make_query("example.com", TYPE_A);
+        bad_ancount[6..8].copy_from_slice(&1u16.to_be_bytes()); // ANCOUNT=1, no RR
+        assert_eq!(inspect_opt(&bad_ancount), OptStatus::Malformed);
+
+        // Compression pointer pointing to header (< 12) is rejected.
+        let mut ptr_to_header = make_query("example.com", TYPE_A);
+        ptr_to_header[6..8].copy_from_slice(&1u16.to_be_bytes());
+        ptr_to_header.extend_from_slice(&[0xC0, 0x00]); // offset 0
+        ptr_to_header.extend_from_slice(&TYPE_A.to_be_bytes());
+        ptr_to_header.extend_from_slice(&CLASS_IN.to_be_bytes());
+        ptr_to_header.extend_from_slice(&60u32.to_be_bytes());
+        ptr_to_header.extend_from_slice(&4u16.to_be_bytes());
+        ptr_to_header.extend_from_slice(&[1, 2, 3, 4]);
+        assert_eq!(inspect_opt(&ptr_to_header), OptStatus::Malformed);
+
+        // Self-referencing / forward compression pointer is rejected.
+        let mut ptr_forward = make_query("example.com", TYPE_A);
+        let name_offset = ptr_forward.len() as u16;
+        ptr_forward[6..8].copy_from_slice(&1u16.to_be_bytes());
+        ptr_forward.extend_from_slice(&(0xC000u16 | name_offset).to_be_bytes());
+        ptr_forward.extend_from_slice(&TYPE_A.to_be_bytes());
+        ptr_forward.extend_from_slice(&CLASS_IN.to_be_bytes());
+        ptr_forward.extend_from_slice(&60u32.to_be_bytes());
+        ptr_forward.extend_from_slice(&4u16.to_be_bytes());
+        ptr_forward.extend_from_slice(&[1, 2, 3, 4]);
+        assert_eq!(inspect_opt(&ptr_forward), OptStatus::Malformed);
+
+        // Valid backward pointer to question name at offset 12 succeeds.
+        let mut valid_ptr = make_query("example.com", TYPE_A);
+        valid_ptr[6..8].copy_from_slice(&1u16.to_be_bytes());
+        valid_ptr.extend_from_slice(&[0xC0, 0x0C]);
+        valid_ptr.extend_from_slice(&TYPE_A.to_be_bytes());
+        valid_ptr.extend_from_slice(&CLASS_IN.to_be_bytes());
+        valid_ptr.extend_from_slice(&60u32.to_be_bytes());
+        valid_ptr.extend_from_slice(&4u16.to_be_bytes());
+        valid_ptr.extend_from_slice(&[1, 2, 3, 4]);
+        assert_eq!(inspect_opt(&valid_ptr), OptStatus::Absent);
     }
 
     #[test]

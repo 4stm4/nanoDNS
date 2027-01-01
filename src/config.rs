@@ -265,6 +265,9 @@ impl Config {
             cfg.upstream = upstream;
         }
         cfg.records = records;
+        if cfg.router_fqdn().len() > 253 {
+            return Err("router_name.domain exceeds maximum DNS name length (253)".into());
+        }
 
         Ok(cfg)
     }
@@ -519,6 +522,9 @@ record=router.lan,A,192.168.4.1,60
         assert!(Config::parse("listen=192.168.1.999:5353\n").is_err());
         assert!(Config::parse("domain=a..b\n").is_err());
         assert!(Config::parse("router_name=bad host\n").is_err());
+        let long_label = "a".repeat(63);
+        let long_part = format!("{long_label}.{long_label}.aa");
+        assert!(Config::parse(&format!("domain={long_part}\nrouter_name={long_part}\n")).is_err());
         assert!(Config::parse("cache true\n").is_err());
         assert!(Config::parse(&format!("cache_ttl={}\n", MAX_CACHE_TTL_SECS + 1)).is_err());
         assert_eq!(Config::parse("cache_ttl=86400\n").unwrap().cache_ttl, 86400);
