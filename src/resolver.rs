@@ -21,7 +21,7 @@ use std::fs::File;
 use std::io::{ErrorKind, Read};
 use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::blocklist::{self, Blocklist};
@@ -39,7 +39,22 @@ const UPSTREAM_DNS_CACHE_TTL: Duration = Duration::from_secs(60);
 const UPSTREAM_DNS_RETRY_BACKOFF: Duration = Duration::from_secs(5);
 
 /// File identity fingerprint used for hot-reload change detection.
+#[cfg(unix)]
+type FileStat = (SystemTime, u64, u64);
+#[cfg(not(unix))]
 type FileStat = (SystemTime, u64);
+
+fn file_stat(meta: &std::fs::Metadata) -> std::io::Result<FileStat> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok((meta.modified()?, meta.len(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        Ok((meta.modified()?, meta.len()))
+    }
+}
 
 /// Shared state for a hot-reloaded file.
 struct FileState<T> {
@@ -61,11 +76,10 @@ impl<T> Drop for ReloadGuard<'_, T> {
     }
 }
 
-/// Open a file once and read its content together with the same inode's `(mtime, len)` (no TOCTOU).
+/// Open a file once and read its content together with the same inode's metadata (no TOCTOU).
 fn read_file_with_stat(path: &str) -> std::io::Result<(String, FileStat)> {
     let mut file = File::open(path)?;
-    let meta = file.metadata()?;
-    let stat = (meta.modified()?, meta.len());
+    let stat = file_stat(&file.metadata()?)?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
     Ok((String::from_utf8_lossy(&bytes).into_owned(), stat))
@@ -123,7 +137,7 @@ fn maybe_reload<T>(
     };
     let _reload_guard = ReloadGuard(mutex);
 
-    let stat = match std::fs::metadata(&path).and_then(|m| Ok((m.modified()?, m.len()))) {
+    let stat = match std::fs::metadata(&path).and_then(|m| file_stat(&m)) {
         Ok(stat) => stat,
         Err(e) => {
             if e.kind() == ErrorKind::NotFound
@@ -163,6 +177,7 @@ fn maybe_reload<T>(
         }
         Err(e) => {
             if e.kind() == ErrorKind::NotFound
+                && last_stat.is_some()
                 && let Some(empty) = clear_on_not_found
             {
                 let old = {
@@ -231,10 +246,64 @@ fn finish_local(raw: &[u8], mut response: Vec<u8>) -> Vec<u8> {
     response
 }
 
-/// Cached resolved addresses for hostname-based upstreams.
-struct ResolvedUpstream {
-    addrs: Vec<SocketAddr>,
-    expires_at: Instant,
+/// Cached state for a hostname-based upstream with single-flight coalescing.
+enum HostLookupState {
+    Ready {
+        addrs: Vec<SocketAddr>,
+        expires_at: Instant,
+    },
+    Failed {
+        message: String,
+        expires_at: Instant,
+    },
+    InFlight {
+        stale: Option<Vec<SocketAddr>>,
+    },
+}
+
+struct UpstreamDnsCache {
+    entries: Mutex<HashMap<String, HostLookupState>>,
+    ready: Condvar,
+}
+
+impl UpstreamDnsCache {
+    fn new() -> Self {
+        Self {
+            entries: Mutex::new(HashMap::new()),
+            ready: Condvar::new(),
+        }
+    }
+}
+
+/// Clears an `InFlight` entry and wakes waiters even if lookup panics.
+struct LookupGuard<'a> {
+    cache: &'a UpstreamDnsCache,
+    upstream: &'a str,
+    stale: Option<Vec<SocketAddr>>,
+    active: bool,
+}
+
+impl Drop for LookupGuard<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        if let Ok(mut map) = self.cache.entries.lock() {
+            if let Some(addrs) = self.stale.take() {
+                if let Some(expires_at) = Instant::now().checked_add(UPSTREAM_DNS_RETRY_BACKOFF) {
+                    map.insert(
+                        self.upstream.to_string(),
+                        HostLookupState::Ready { addrs, expires_at },
+                    );
+                } else {
+                    map.remove(self.upstream);
+                }
+            } else {
+                map.remove(self.upstream);
+            }
+            self.cache.ready.notify_all();
+        }
+    }
 }
 
 /// Resolver state: config, leases, blocklist, upstream_file, upstream DNS cache, and response cache.
@@ -243,7 +312,7 @@ pub struct Resolver {
     leases: Mutex<FileState<HashMap<String, Lease>>>,
     blocklist: Mutex<FileState<Blocklist>>,
     upstreams: Mutex<FileState<Vec<String>>>,
-    resolved_upstreams: Mutex<HashMap<String, ResolvedUpstream>>,
+    resolved_upstreams: UpstreamDnsCache,
     cache: Mutex<Cache>,
     router_fqdn: String,
     domain_suffix: String,
@@ -277,7 +346,7 @@ impl Resolver {
             parse_upstreams,
             Vec::new,
         );
-        let resolved_upstreams = Mutex::new(HashMap::new());
+        let resolved_upstreams = UpstreamDnsCache::new();
 
         let cache = Mutex::new(Cache::new(
             config.cache,
@@ -413,77 +482,122 @@ impl Resolver {
         }
     }
 
-    /// Expand upstreams to numeric `SocketAddr` values, caching hostname lookups.
-    fn resolve_upstreams(&self, upstreams: Vec<String>) -> Result<Vec<SocketAddr>, std::io::Error> {
-        let mut resolved = Vec::with_capacity(upstreams.len());
-        let mut last_err = None;
-        for upstream in upstreams {
-            if let Ok(Some(addr)) = config::parse_numeric_upstream(&upstream) {
-                resolved.push(addr.parse().map_err(std::io::Error::other)?);
-                continue;
-            }
-            let now = Instant::now();
-            let cached = {
-                let map = self.resolved_upstreams.lock().unwrap();
-                map.get(&upstream).map(|e| (e.addrs.clone(), e.expires_at))
-            };
-            if let Some((addrs, expires_at)) = &cached
-                && *expires_at > now
-            {
-                resolved.extend_from_slice(addrs);
-                continue;
-            }
-            match upstream.to_socket_addrs() {
-                Ok(iter) => {
-                    let addrs: Vec<SocketAddr> = iter.collect();
-                    if addrs.is_empty() {
-                        if let Some((stale, _)) = cached {
-                            self.bump_stale_upstream(&upstream, stale.clone(), now);
-                            resolved.extend_from_slice(&stale);
-                        } else {
-                            last_err = Some(std::io::Error::new(
-                                ErrorKind::NotFound,
-                                format!("upstream '{upstream}' resolved to no addresses"),
-                            ));
-                        }
-                    } else {
-                        if let Some(expires_at) = now.checked_add(UPSTREAM_DNS_CACHE_TTL) {
-                            self.resolved_upstreams.lock().unwrap().insert(
-                                upstream,
-                                ResolvedUpstream {
-                                    addrs: addrs.clone(),
-                                    expires_at,
-                                },
-                            );
-                        }
-                        resolved.extend_from_slice(&addrs);
-                    }
-                }
-                Err(e) => {
-                    if let Some((stale, _)) = cached {
-                        self.bump_stale_upstream(&upstream, stale.clone(), now);
-                        resolved.extend_from_slice(&stale);
-                    } else {
-                        last_err = Some(e);
-                    }
-                }
-            }
+    /// Resolve a single upstream to numeric `SocketAddr` values with single-flight caching.
+    fn resolve_upstream(&self, upstream: &str) -> Result<Vec<SocketAddr>, std::io::Error> {
+        if let Ok(Some(addr)) = config::parse_numeric_upstream(upstream) {
+            return Ok(vec![addr.parse().map_err(std::io::Error::other)?]);
         }
-        if resolved.is_empty()
-            && let Some(err) = last_err
+        let stale = {
+            let mut map = self.resolved_upstreams.entries.lock().unwrap();
+            loop {
+                let now = Instant::now();
+                match map.get(upstream) {
+                    Some(HostLookupState::Ready { addrs, expires_at }) if *expires_at > now => {
+                        return Ok(addrs.clone());
+                    }
+                    Some(HostLookupState::Failed {
+                        message,
+                        expires_at,
+                    }) if *expires_at > now => {
+                        return Err(std::io::Error::other(message.clone()));
+                    }
+                    Some(HostLookupState::InFlight { stale: Some(addrs) }) => {
+                        return Ok(addrs.clone());
+                    }
+                    Some(HostLookupState::InFlight { stale: None }) => {
+                        map = self.resolved_upstreams.ready.wait(map).unwrap();
+                    }
+                    _ => {
+                        let stale = match map.remove(upstream) {
+                            Some(HostLookupState::Ready { addrs, .. }) => Some(addrs),
+                            Some(HostLookupState::InFlight { stale }) => stale,
+                            _ => None,
+                        };
+                        map.insert(
+                            upstream.to_string(),
+                            HostLookupState::InFlight {
+                                stale: stale.clone(),
+                            },
+                        );
+                        break stale;
+                    }
+                }
+            }
+        };
+        let mut guard = LookupGuard {
+            cache: &self.resolved_upstreams,
+            upstream,
+            stale: stale.clone(),
+            active: true,
+        };
+        let lookup = upstream
+            .to_socket_addrs()
+            .map(|iter| iter.collect::<Vec<_>>());
+        let now = Instant::now();
+        let (state, result) = match lookup {
+            Ok(addrs) if !addrs.is_empty() => {
+                let state = now.checked_add(UPSTREAM_DNS_CACHE_TTL).map(|expires_at| {
+                    HostLookupState::Ready {
+                        addrs: addrs.clone(),
+                        expires_at,
+                    }
+                });
+                (state, Ok(addrs))
+            }
+            Ok(_) => {
+                let message = format!("upstream '{upstream}' resolved to no addresses");
+                if let Some(addrs) = stale {
+                    let state = now
+                        .checked_add(UPSTREAM_DNS_RETRY_BACKOFF)
+                        .map(|expires_at| HostLookupState::Ready {
+                            addrs: addrs.clone(),
+                            expires_at,
+                        });
+                    (state, Ok(addrs))
+                } else {
+                    let state = now
+                        .checked_add(UPSTREAM_DNS_RETRY_BACKOFF)
+                        .map(|expires_at| HostLookupState::Failed {
+                            message: message.clone(),
+                            expires_at,
+                        });
+                    (
+                        state,
+                        Err(std::io::Error::new(ErrorKind::NotFound, message)),
+                    )
+                }
+            }
+            Err(e) => {
+                if let Some(addrs) = stale {
+                    let state = now
+                        .checked_add(UPSTREAM_DNS_RETRY_BACKOFF)
+                        .map(|expires_at| HostLookupState::Ready {
+                            addrs: addrs.clone(),
+                            expires_at,
+                        });
+                    (state, Ok(addrs))
+                } else {
+                    let state = now
+                        .checked_add(UPSTREAM_DNS_RETRY_BACKOFF)
+                        .map(|expires_at| HostLookupState::Failed {
+                            message: e.to_string(),
+                            expires_at,
+                        });
+                    (state, Err(e))
+                }
+            }
+        };
         {
-            return Err(err);
+            let mut map = self.resolved_upstreams.entries.lock().unwrap();
+            guard.active = false;
+            if let Some(next_state) = state {
+                map.insert(upstream.to_string(), next_state);
+            } else {
+                map.remove(upstream);
+            }
+            self.resolved_upstreams.ready.notify_all();
         }
-        Ok(resolved)
-    }
-
-    fn bump_stale_upstream(&self, upstream: &str, addrs: Vec<SocketAddr>, now: Instant) {
-        if let Some(expires_at) = now.checked_add(UPSTREAM_DNS_RETRY_BACKOFF) {
-            self.resolved_upstreams
-                .lock()
-                .unwrap()
-                .insert(upstream.to_string(), ResolvedUpstream { addrs, expires_at });
-        }
+        result
     }
 
     /// Return whether `name` belongs to the local zone (`domain` or `*.domain`).
@@ -618,7 +732,7 @@ impl Resolver {
             .unwrap_or_else(|| self.forward_or_servfail(query, raw, transport))
     }
 
-    /// Look up a cacheable query, rewrite ID/RD, and echo a bare OPT for EDNS0 clients.
+    /// Look up a cacheable query, rewrite ID/RD/AD/qname casing, and echo a bare OPT for EDNS0 clients.
     fn lookup_cache(&self, query: &Query, raw: &[u8]) -> Option<Vec<u8>> {
         if !self.cache_enabled() || !should_use_cache(query) {
             return None;
@@ -627,19 +741,24 @@ impl Resolver {
         let qtype = query.question.qtype;
         let qclass = query.question.qclass;
         let dnssec_ok = dns::has_edns_do(raw);
-        let mut cached = self
-            .cache
-            .lock()
-            .unwrap()
-            .get(name, qtype, qclass, dnssec_ok)?;
-        // Rewrite DNS transaction ID and RD bit to match the current query.
-        if cached.len() >= 3 {
+        let authentic_data = query.header.flags & 0x0020 != 0;
+        let mut cached =
+            self.cache
+                .lock()
+                .unwrap()
+                .get(name, qtype, qclass, dnssec_ok, authentic_data)?;
+        // Rewrite DNS transaction ID, RD bit, and question casing to match the current query.
+        if cached.len() >= 4 {
             let id = query.header.id.to_be_bytes();
             cached[0] = id[0];
             cached[1] = id[1];
             let rd = ((query.header.flags >> 8) as u8) & 0x01;
             cached[2] = (cached[2] & !0x01) | rd;
+            if !authentic_data {
+                cached[3] &= !0x20;
+            }
         }
+        dns::rewrite_question_name(&mut cached, raw);
         if dns::has_edns(raw) {
             dns::append_edns_opt(&mut cached, dns::MAX_UDP_EDNS as u16, 0, dnssec_ok);
         }
@@ -657,11 +776,13 @@ impl Resolver {
             return;
         };
         let dnssec_ok = dns::has_edns_do(raw);
+        let authentic_data = query.header.flags & 0x0020 != 0;
         self.cache.lock().unwrap().put(
             &query.question.name,
             query.question.qtype,
             query.question.qclass,
             dnssec_ok,
+            authentic_data,
             cacheable,
         );
     }
@@ -671,9 +792,9 @@ impl Resolver {
     /// Network I/O runs with no locks held; the cache mutex is only acquired for insertion.
     pub fn forward_or_servfail(&self, query: &Query, raw: &[u8], transport: Transport) -> Vec<u8> {
         let raw_upstreams = self.current_upstreams();
-        let result = self
-            .resolve_upstreams(raw_upstreams)
-            .and_then(|upstreams| forward::forward(raw, &upstreams, transport));
+        let result = forward::forward_with_resolver(raw, &raw_upstreams, transport, |upstream| {
+            self.resolve_upstream(upstream)
+        });
         match result {
             Ok(resp) => {
                 self.maybe_cache_response(query, raw, &resp);
@@ -850,7 +971,7 @@ mod tests {
         r.cache
             .lock()
             .unwrap()
-            .put("example.com", type_aaaa, CLASS_IN, false, cached);
+            .put("example.com", type_aaaa, CLASS_IN, false, false, cached);
         let mut q = query("example.com", type_aaaa);
         q.header.id = 0x1234;
         let resp = r.resolve(&q, &[], Transport::Udp);
@@ -869,7 +990,7 @@ mod tests {
         r.cache
             .lock()
             .unwrap()
-            .put("example.com", TYPE_A, CLASS_IN, false, cached);
+            .put("example.com", TYPE_A, CLASS_IN, false, false, cached);
 
         let mut rd_zero = query("example.com", TYPE_A);
         rd_zero.header.flags = 0x0000; // RD=0
@@ -1065,8 +1186,8 @@ mod tests {
         std::fs::write(&path, "tracker.example.com\n").unwrap();
         {
             let mut state = r.blocklist.lock().unwrap();
-            if let Some((mtime, _)) = state.last_stat {
-                state.last_stat = Some((mtime, 999));
+            if let Some(stat) = state.last_stat.as_mut() {
+                stat.1 = 999;
             }
             state.last_reload = Instant::now() - RELOAD_INTERVAL * 2;
         }
@@ -1147,11 +1268,61 @@ mod tests {
         std::fs::write(&path, b"fresh.example.com\n").unwrap();
         {
             let mut state = r.blocklist.lock().unwrap();
-            if let Some((mtime, _)) = state.last_stat {
-                state.last_stat = Some((mtime, 999));
+            if let Some(stat) = state.last_stat.as_mut() {
+                stat.1 = 999;
             }
         }
         r.reload_files(false);
         assert!(r.is_blocked("fresh.example.com"));
+    }
+
+    #[test]
+    fn cache_rewrites_question_casing_and_isolates_ad_bit() {
+        let mut cfg = base_config();
+        cfg.cache = true;
+        let r = Resolver::new(cfg);
+
+        let mut raw_mixed = vec![
+            0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        for label in ["ExAmPlE", "CoM"] {
+            raw_mixed.push(label.len() as u8);
+            raw_mixed.extend_from_slice(label.as_bytes());
+        }
+        raw_mixed.push(0);
+        raw_mixed.extend_from_slice(&TYPE_A.to_be_bytes());
+        raw_mixed.extend_from_slice(&CLASS_IN.to_be_bytes());
+
+        let mut reply_mixed = raw_mixed.clone();
+        reply_mixed[2] = 0x81;
+        reply_mixed[3] = 0xA0; // RA=1, AD=1
+        let q = query("example.com", TYPE_A);
+        r.maybe_cache_response(&q, &raw_mixed, &reply_mixed);
+
+        let mut raw_lower = raw_mixed.clone();
+        raw_lower[12..25].copy_from_slice(b"\x07example\x03com\x00");
+        let hit = r.lookup_cache(&q, &raw_lower).unwrap();
+        assert_eq!(&hit[12..25], b"\x07example\x03com\x00");
+        assert_eq!(hit[3] & 0x20, 0); // AD cleared for AD=0 query
+
+        let mut q_ad = query("example.com", TYPE_A);
+        q_ad.header.flags = 0x0120; // RD=1, AD=1
+        assert!(r.lookup_cache(&q_ad, &raw_lower).is_none());
+    }
+
+    #[test]
+    fn resolve_upstream_serves_stale_while_in_flight() {
+        let r = Resolver::new(base_config());
+        let stale_addr: SocketAddr = "9.9.9.9:53".parse().unwrap();
+        r.resolved_upstreams.entries.lock().unwrap().insert(
+            "dns.example:53".to_string(),
+            HostLookupState::InFlight {
+                stale: Some(vec![stale_addr]),
+            },
+        );
+        assert_eq!(
+            r.resolve_upstream("dns.example:53").unwrap(),
+            vec![stale_addr]
+        );
     }
 }

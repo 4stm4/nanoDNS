@@ -297,6 +297,11 @@ pub fn parse_numeric_upstream(value: &str) -> Result<Option<String>, &'static st
     Ok(None)
 }
 
+/// Return true if a normalized host looks like a malformed numeric IPv4 address (digits and dots only).
+fn is_malformed_ipv4_like(host: &str) -> bool {
+    !host.is_empty() && host.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+}
+
 /// Validate a listen address (`ip:port` or `host:port`; port 0 allowed for ephemeral binding).
 fn validate_listen(value: &str) -> Result<(), &'static str> {
     if value.parse::<SocketAddr>().is_ok() {
@@ -304,9 +309,11 @@ fn validate_listen(value: &str) -> Result<(), &'static str> {
     }
     if let Some((host, port)) = value.rsplit_once(':')
         && port.parse::<u16>().is_ok()
-        && crate::dns::is_valid_domain_name(&normalize_name(host))
     {
-        return Ok(());
+        let norm_host = normalize_name(host);
+        if crate::dns::is_valid_domain_name(&norm_host) && !is_malformed_ipv4_like(&norm_host) {
+            return Ok(());
+        }
     }
     Err("expected ip:port or host:port")
 }
@@ -324,7 +331,7 @@ fn normalize_upstream(value: &str) -> Result<(String, bool), &'static str> {
             return Err("port must be greater than 0");
         }
         let norm_host = normalize_name(host);
-        if crate::dns::is_valid_domain_name(&norm_host) {
+        if crate::dns::is_valid_domain_name(&norm_host) && !is_malformed_ipv4_like(&norm_host) {
             return Ok((format!("{norm_host}:{port_num}"), true));
         }
     }
@@ -505,9 +512,11 @@ record=router.lan,A,192.168.4.1,60
         assert!(Config::parse("upstream=1.1.1.1:0\n").is_err());
         assert!(Config::parse("upstream=dns.example:0\n").is_err());
         assert!(Config::parse("upstream=bad host:53\n").is_err());
+        assert!(Config::parse("upstream=192.168.1.999:53\n").is_err());
         assert!(Config::parse("listen=\n").is_err());
         assert!(Config::parse("listen=0.0.0.0\n").is_err());
         assert!(Config::parse("listen=bad host:5353\n").is_err());
+        assert!(Config::parse("listen=192.168.1.999:5353\n").is_err());
         assert!(Config::parse("domain=a..b\n").is_err());
         assert!(Config::parse("router_name=bad host\n").is_err());
         assert!(Config::parse("cache true\n").is_err());

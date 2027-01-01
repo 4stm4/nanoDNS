@@ -314,16 +314,33 @@ struct OptRecord {
     dnssec_ok: bool,
 }
 
-/// Locate the EDNS0 OPT record in the Additional section along with its byte span `[start, end)`.
+/// Result of inspecting the Additional section for an EDNS0 OPT record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OptStatus {
+    /// No OPT record and the Additional section is well-formed (or empty).
+    Absent,
+    /// A single valid root-owned EDNS version 0 OPT record.
+    Version0 { payload_size: u16, dnssec_ok: bool },
+    /// A single valid root-owned OPT record with version != 0.
+    UnsupportedVersion,
+    /// Truncated Additional/OPT section, non-root OPT owner name, or duplicate OPT records.
+    Malformed,
+}
+
+/// Parsed OPT record and its byte span `[start, end)` inside the packet.
+#[derive(Debug, Clone, Copy)]
+struct OptSpan {
+    opt: OptRecord,
+    start: usize,
+    end: usize,
+}
+
+/// Walk all DNS sections to locate a single valid root-owned OPT record and total message length.
 ///
-/// Returns `Ok(None)` when the packet parses cleanly without an OPT record,
-/// `Ok(Some((opt, start, end)))` when a single valid root-owned OPT record is present,
-/// and `Err(())` when any section is malformed or contains invalid/duplicate OPT records.
-fn find_opt_span(buf: &[u8]) -> Result<Option<(OptRecord, usize, usize)>, ()> {
+/// Returns `Ok((opt_span, message_end))`, or `Err(())` when any section is malformed or contains
+/// invalid/duplicate OPT records.
+fn walk_opt_span(buf: &[u8]) -> Result<(Option<OptSpan>, usize), ()> {
     let header = parse_header(buf).map_err(|_| ())?;
-    if header.arcount == 0 {
-        return Ok(None);
-    }
     let mut pos = 12usize;
     for _ in 0..header.qdcount {
         let next = skip_name(buf, pos).ok_or(())?;
@@ -367,63 +384,141 @@ fn find_opt_span(buf: &[u8]) -> Result<Option<(OptRecord, usize, usize)>, ()> {
             if found.is_some() || next != name_start + 1 || buf[name_start] != 0 {
                 return Err(());
             }
-            found = Some((
-                OptRecord {
+            found = Some(OptSpan {
+                opt: OptRecord {
                     payload_size: rclass,
                     ext_rcode,
                     version,
                     dnssec_ok,
                 },
-                name_start,
+                start: name_start,
                 end,
-            ));
+            });
         }
         pos = end;
     }
-    Ok(found)
+    Ok((found, pos))
+}
+
+/// Locate the EDNS0 OPT record in the Additional section along with its byte span `[start, end)`.
+///
+/// Fast-paths `ARCOUNT == 0` as `Ok(None)`.
+fn find_opt_span(buf: &[u8]) -> Result<Option<OptSpan>, ()> {
+    let header = parse_header(buf).map_err(|_| ())?;
+    if header.arcount == 0 {
+        return Ok(None);
+    }
+    walk_opt_span(buf).map(|(opt, _)| opt)
+}
+
+/// Inspect the Additional section for an EDNS0 OPT record.
+pub fn inspect_opt(buf: &[u8]) -> OptStatus {
+    match find_opt_span(buf) {
+        Ok(None) => OptStatus::Absent,
+        Ok(Some(span)) if span.opt.version == 0 => OptStatus::Version0 {
+            payload_size: span.opt.payload_size,
+            dnssec_ok: span.opt.dnssec_ok,
+        },
+        Ok(Some(_)) => OptStatus::UnsupportedVersion,
+        Err(()) => OptStatus::Malformed,
+    }
 }
 
 /// Locate the EDNS0 OPT record in the Additional section.
 fn parse_opt_record(buf: &[u8]) -> Result<Option<OptRecord>, ()> {
-    find_opt_span(buf).map(|found| found.map(|(opt, _, _)| opt))
+    find_opt_span(buf).map(|found| found.map(|span| span.opt))
 }
 
 /// Determine the maximum UDP response size for a query (512 without EDNS0,
 /// otherwise the OPT payload size clamped to `[512, 4096]`).
 pub fn udp_response_limit(buf: &[u8]) -> usize {
-    parse_opt_record(buf)
-        .ok()
-        .flatten()
-        .filter(|opt| opt.version == 0)
-        .map(|opt| (opt.payload_size as usize).clamp(MAX_UDP_STANDARD, MAX_UDP_EDNS))
-        .unwrap_or(MAX_UDP_STANDARD)
+    match inspect_opt(buf) {
+        OptStatus::Version0 { payload_size, .. } => {
+            (payload_size as usize).clamp(MAX_UDP_STANDARD, MAX_UDP_EDNS)
+        }
+        _ => MAX_UDP_STANDARD,
+    }
 }
 
 /// Return true when `buf` carries a valid EDNS0 (version 0) OPT record.
 pub fn has_edns(buf: &[u8]) -> bool {
-    matches!(parse_opt_record(buf), Ok(Some(opt)) if opt.version == 0)
+    matches!(inspect_opt(buf), OptStatus::Version0 { .. })
 }
 
 /// Return true when `buf` carries a valid OPT record with an unsupported EDNS version (!= 0).
+#[cfg(test)]
 pub fn has_unsupported_edns_version(buf: &[u8]) -> bool {
-    matches!(parse_opt_record(buf), Ok(Some(opt)) if opt.version != 0)
+    matches!(inspect_opt(buf), OptStatus::UnsupportedVersion)
 }
 
 /// Return true when `buf` carries a valid EDNS0 (version 0) OPT record with DO=1.
 pub fn has_edns_do(buf: &[u8]) -> bool {
-    matches!(parse_opt_record(buf), Ok(Some(opt)) if opt.version == 0 && opt.dnssec_ok)
+    matches!(
+        inspect_opt(buf),
+        OptStatus::Version0 {
+            dnssec_ok: true,
+            ..
+        }
+    )
+}
+
+/// Rewrite the Question QNAME bytes in `response` to match `query`'s casing.
+///
+/// Leaves `response` untouched when either packet is not a single-question message,
+/// uses compression in the question name, or has a different name/length.
+pub fn rewrite_question_name(response: &mut [u8], query: &[u8]) {
+    let Ok(req_header) = parse_header(query) else {
+        return;
+    };
+    let Ok(resp_header) = parse_header(response) else {
+        return;
+    };
+    if req_header.qdcount != 1 || resp_header.qdcount != 1 {
+        return;
+    }
+    let mut pos = 12usize;
+    loop {
+        let Some(&req_len) = query.get(pos) else {
+            return;
+        };
+        let Some(&resp_len) = response.get(pos) else {
+            return;
+        };
+        if req_len != resp_len || req_len & 0xC0 != 0 || req_len > 63 {
+            return;
+        }
+        pos += 1;
+        if req_len == 0 {
+            break;
+        }
+        let end = pos + usize::from(req_len);
+        let (Some(req_label), Some(resp_label)) = (query.get(pos..end), response.get(pos..end))
+        else {
+            return;
+        };
+        if !req_label.eq_ignore_ascii_case(resp_label) {
+            return;
+        }
+        pos = end;
+    }
+    response[12..pos].copy_from_slice(&query[12..pos]);
 }
 
 /// Return a cache-safe copy of `buf` without any trailing EDNS0 OPT record.
 ///
-/// Returns `None` when the Additional/OPT section is malformed, carries a
-/// non-trailing OPT record (whose removal could invalidate compression offsets),
-/// or carries an OPT record with non-zero version or extended RCODE.
+/// Returns `None` when the message has trailing bytes past the last section,
+/// the Additional/OPT section is malformed, carries a non-trailing OPT record
+/// (whose removal could invalidate compression offsets), or carries an OPT record
+/// with non-zero version or extended RCODE.
 pub fn strip_trailing_opt(buf: &[u8]) -> Option<Vec<u8>> {
-    match find_opt_span(buf).ok()? {
+    let (found, msg_end) = walk_opt_span(buf).ok()?;
+    if msg_end != buf.len() {
+        return None;
+    }
+    match found {
         None => Some(buf.to_vec()),
-        Some((opt, start, end)) if end == buf.len() && opt.version == 0 && opt.ext_rcode == 0 => {
-            let mut out = buf[..start].to_vec();
+        Some(span) if span.end == buf.len() && span.opt.version == 0 && span.opt.ext_rcode == 0 => {
+            let mut out = buf[..span.start].to_vec();
             let arcount = u16::from_be_bytes([out[10], out[11]]);
             if arcount == 0 {
                 return None;
@@ -912,5 +1007,29 @@ mod tests {
             DeadlineIo::new(&mut sink, elapsed, "expired", |_, _| Ok(()), |_, _| Ok(()));
         let err = std::io::Write::write(&mut writer, &[1, 2]).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn strip_trailing_opt_rejects_trailing_bytes_without_arcount() {
+        let mut with_garbage = make_query("example.com", TYPE_A);
+        with_garbage[2] = 0x81;
+        with_garbage[3] = 0x80;
+        with_garbage.extend_from_slice(&[0xDE, 0xAD]);
+        assert_eq!(strip_trailing_opt(&with_garbage), None);
+    }
+
+    #[test]
+    fn rewrite_question_name_matches_query_casing_only_when_equal() {
+        let mixed = make_query("ExAmPlE.CoM", TYPE_A);
+        let mut resp = make_query("example.com", TYPE_A);
+        resp[2] = 0x81;
+        resp[3] = 0x80;
+        rewrite_question_name(&mut resp, &mixed);
+        assert_eq!(&resp[12..25], &mixed[12..25]);
+
+        let other = make_query("otherxx.com", TYPE_A);
+        let before = resp.clone();
+        rewrite_question_name(&mut resp, &other);
+        assert_eq!(resp, before);
     }
 }
