@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0]
+
 ### Added
 - DNS over TCP listener and upstream TCP forwarding with automatic fallback on
   truncated (`TC=1`) UDP replies and oversized UDP replies (`> 4096` bytes).
@@ -81,9 +83,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   upstreams cannot exhaust `max_inflight` and starve them; apply a single
   deadline across upstream TCP connect/write/read and fail over to the next
   upstream on `SERVFAIL` or `TC=1` with failed TCP fallback.
-- Detect hot-reload changes via `(mtime, size)`, fix the removal log message
-  when `clear_on_not_found` runs after `read_file_with_stat` fails with
-  `NotFound`, and cap expiring DHCP lease TTLs to the remaining lifetime.
+- Detect hot-reload changes via `(mtime, size)` (and inode on Unix), move
+  file reloads onto a background thread off the UDP fast path, fix the removal
+  log message when `clear_on_not_found` runs after `read_file_with_stat` fails
+  with `NotFound`, cap expiring DHCP lease TTLs to the remaining lifetime, and
+  skip invalid or multi-label DHCP hostnames.
+- Enforce TCP read/write deadlines, isolate EDNS0 OPT records in the cache
+  (with a 4085-byte cap so appending an 11-byte OPT stays within 4096 bytes),
+  bypass the cache when EDNS Client Subnet (ECS) appears in queries or
+  responses, keep `CacheKey` equality/hashing aligned via `CacheKeyView`, and
+  preserve `DO`/`AD`/`RA`/`CD` flags consistently across local responses, cache
+  hits, and truncated UDP replies.
+- Tighten EDNS0 OPT TLV validation and backward compression pointer target
+  checks, reject UDP queries larger than 4096 bytes with `FORMERR`, validate
+  `router_name.domain` length (<= 253), and inspect OPT once per query.
+- Resolve hostname upstreams lazily with per-upstream wait deadlines, check
+  Additional/OPT validity inside the UDP receive loop, prefer complete
+  `SERVFAIL` over truncated `SERVFAIL` on failover, and replace
+  thread-per-request spawning with independent lazy bounded UDP/TCP worker
+  pools and rate-limited TCP overload logging.
 
 ## [0.4.0]
 

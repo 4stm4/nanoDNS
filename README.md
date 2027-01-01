@@ -1,7 +1,7 @@
 # nanoDNS
 
 [![CI](https://github.com/4stm4/nanoDNS/actions/workflows/ci.yml/badge.svg)](https://github.com/4stm4/nanoDNS/actions/workflows/ci.yml)
-[![version](https://img.shields.io/badge/version-0.4.0-blue)](https://github.com/4stm4/nanoDNS/releases)
+[![version](https://img.shields.io/badge/version-0.5.0-blue)](https://github.com/4stm4/nanoDNS/releases)
 [![license](https://img.shields.io/badge/license-AGPL--3.0-blue)](LICENSE)
 [![dependencies](https://img.shields.io/badge/dependencies-std%20only-success)](Cargo.toml)
 
@@ -180,7 +180,7 @@ captive portal page). Queries that are **not A** or **not IN** are served from
 the cache when enabled, otherwise **forwarded** to upstream (a simple choice
 instead of returning NOTIMP).
 
-## Current limitations (v0.4)
+## Current limitations (v0.5)
 
 - one question per packet only (`FORMERR` otherwise);
 - only A records are served locally (other IN queries in the local zone return
