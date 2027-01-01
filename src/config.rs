@@ -3,7 +3,7 @@
 //! Неизвестные ключи и пустые строки игнорируются, строки с `#` — комментарии.
 
 use std::collections::HashMap;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 /// Статическая A-запись из конфига.
 #[derive(Debug, Clone, PartialEq)]
@@ -101,7 +101,7 @@ impl Config {
             }
             let Some((key, value)) = line.split_once('=') else {
                 eprintln!(
-                    "config: строка {}: нет '=', пропускаю: {}",
+                    "config: line {}: missing '=', skipping: {}",
                     lineno + 1,
                     line
                 );
@@ -110,11 +110,47 @@ impl Config {
             let key = key.trim();
             let value = value.trim();
             match key {
-                "upstream" => upstream.push(value.to_string()),
+                "upstream" => {
+                    if value.is_empty() {
+                        eprintln!("config: line {}: empty upstream, skipping", lineno + 1);
+                    } else {
+                        match normalize_upstream(value) {
+                            Ok((addr, uses_hostname)) => {
+                                if uses_hostname {
+                                    eprintln!(
+                                        "config: line {}: hostname upstream '{}' uses blocking system DNS without timeout",
+                                        lineno + 1,
+                                        value
+                                    );
+                                }
+                                upstream.push(addr);
+                            }
+                            Err(e) => {
+                                return Err(format!(
+                                    "line {}: invalid upstream '{}': {}",
+                                    lineno + 1,
+                                    value,
+                                    e
+                                )
+                                .into());
+                            }
+                        }
+                    }
+                }
                 "record" => match parse_record(value) {
-                    Ok(rec) => records.push(rec),
+                    Ok(rec) => {
+                        if records.iter().any(|existing| existing.name == rec.name) {
+                            eprintln!(
+                                "config: line {}: duplicate record '{}', keeping first entry",
+                                lineno + 1,
+                                rec.name
+                            );
+                        } else {
+                            records.push(rec);
+                        }
+                    }
                     Err(e) => eprintln!(
-                        "config: строка {}: плохая record '{}': {}",
+                        "config: line {}: invalid record '{}': {}",
                         lineno + 1,
                         value,
                         e
@@ -138,12 +174,10 @@ impl Config {
         if let Some(v) = simple.get("router_ip") {
             cfg.router_ip = v.parse()?;
         }
-        cfg.upstream_file = simple.get("upstream_file").cloned();
-        if let Some(v) = simple.get("lease_file") {
-            cfg.lease_file = Some(v.clone());
-        }
+        cfg.upstream_file = non_empty(simple.get("upstream_file"));
+        cfg.lease_file = non_empty(simple.get("lease_file"));
         if let Some(v) = simple.get("cache") {
-            cfg.cache = parse_bool(v);
+            cfg.cache = parse_bool(v).map_err(|e| format!("invalid cache value '{v}': {e}"))?;
         }
         if let Some(v) = simple.get("cache_max_entries") {
             cfg.cache_max_entries = v.parse()?;
@@ -154,9 +188,7 @@ impl Config {
         if let Some(v) = simple.get("max_inflight") {
             cfg.max_inflight = v.parse()?;
         }
-        if let Some(v) = simple.get("block_file") {
-            cfg.block_file = Some(v.clone());
-        }
+        cfg.block_file = non_empty(simple.get("block_file"));
         if let Some(v) = simple.get("block_response") {
             cfg.block_response = if v.eq_ignore_ascii_case("nxdomain") {
                 BlockResponse::NxDomain
@@ -165,7 +197,7 @@ impl Config {
             };
         }
         if let Some(v) = simple.get("captive") {
-            cfg.captive = parse_bool(v);
+            cfg.captive = parse_bool(v).map_err(|e| format!("invalid captive value '{v}': {e}"))?;
         }
         if let Some(v) = simple.get("captive_ip") {
             cfg.captive_ip = v.parse()?;
@@ -179,27 +211,53 @@ impl Config {
     }
 }
 
-/// Разобрать "true"/"1"/"yes" как true (без учёта регистра).
-fn parse_bool(v: &str) -> bool {
-    matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "on")
+fn non_empty(value: Option<&String>) -> Option<String> {
+    value.filter(|v| !v.is_empty()).cloned()
+}
+
+/// Проверить и нормализовать upstream (`ip:port`, голый `ip` -> порт 53, либо `host:port`).
+/// Возвращает `(normalized, uses_hostname)`.
+fn normalize_upstream(value: &str) -> Result<(String, bool), &'static str> {
+    if let Ok(addr) = value.parse::<SocketAddr>() {
+        return Ok((addr.to_string(), false));
+    }
+    if let Ok(ip) = value.parse::<IpAddr>() {
+        return Ok((SocketAddr::new(ip, 53).to_string(), false));
+    }
+    if let Some((host, port)) = value.rsplit_once(':')
+        && !host.is_empty()
+        && port.parse::<u16>().is_ok()
+    {
+        return Ok((value.to_string(), true));
+    }
+    Err("expected ip, ip:port, or host:port")
+}
+
+/// Разобрать булево значение ("true"/"1"/"yes"/"on" или "false"/"0"/"no"/"off").
+fn parse_bool(v: &str) -> Result<bool, &'static str> {
+    match v.to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Ok(true),
+        "false" | "0" | "no" | "off" => Ok(false),
+        _ => Err("expected true/false/yes/no/on/off/1/0"),
+    }
 }
 
 /// Разобрать одну запись формата `name,A,ip,ttl`.
 fn parse_record(value: &str) -> Result<StaticRecord, Box<dyn std::error::Error>> {
     let parts: Vec<&str> = value.split(',').map(|s| s.trim()).collect();
     if parts.len() != 4 {
-        return Err("ожидается формат name,A,ip,ttl".into());
+        return Err("expected format name,A,ip,ttl".into());
+    }
+    let name = normalize_name(parts[0]);
+    if name.is_empty() {
+        return Err("record name must not be empty".into());
     }
     if !parts[1].eq_ignore_ascii_case("A") {
-        return Err("поддерживается только тип A".into());
+        return Err("only record type A is supported".into());
     }
     let ip: Ipv4Addr = parts[2].parse()?;
     let ttl: u32 = parts[3].parse()?;
-    Ok(StaticRecord {
-        name: normalize_name(parts[0]),
-        ip,
-        ttl,
-    })
+    Ok(StaticRecord { name, ip, ttl })
 }
 
 #[cfg(test)]
@@ -299,9 +357,42 @@ record=router.lan,A,192.168.4.1,60
     #[test]
     fn bad_record_does_not_fail_parse() {
         // Плохая запись логируется и пропускается, конфиг остаётся валидным.
-        let text = "record=broken\nrecord=ok.lan,A,10.0.0.1,30\n";
+        let text = "record=broken\nrecord=,A,10.0.0.2,30\nrecord=ok.lan,A,10.0.0.1,30\n";
         let cfg = Config::parse(text).unwrap();
         assert_eq!(cfg.records.len(), 1);
         assert_eq!(cfg.records[0].name, "ok.lan");
+    }
+
+    #[test]
+    fn empty_file_paths_and_upstream_are_ignored() {
+        let text = "upstream=\nupstream_file=\nlease_file=\nblock_file=\n";
+        let cfg = Config::parse(text).unwrap();
+        assert_eq!(cfg.upstream, vec!["1.1.1.1:53".to_string()]);
+        assert_eq!(cfg.upstream_file, None);
+        assert_eq!(cfg.lease_file, None);
+        assert_eq!(cfg.block_file, None);
+    }
+
+    #[test]
+    fn upstream_validation_and_bare_ip() {
+        let cfg = Config::parse("upstream=9.9.9.9\nupstream=dns.example:5353\n").unwrap();
+        assert_eq!(cfg.upstream, vec!["9.9.9.9:53", "dns.example:5353"]);
+        assert!(Config::parse("upstream=not-an-address\n").is_err());
+        assert!(Config::parse("upstream=1.1.1.1:notaport\n").is_err());
+    }
+
+    #[test]
+    fn invalid_bool_fails_parse() {
+        assert!(Config::parse("cache=treu\n").is_err());
+        assert!(Config::parse("captive=maybe\n").is_err());
+        assert!(!Config::parse("cache=off\n").unwrap().cache);
+    }
+
+    #[test]
+    fn duplicate_record_keeps_first_entry() {
+        let text = "record=app.lan,A,10.0.0.1,30\nrecord=app.lan,A,10.0.0.2,60\n";
+        let cfg = Config::parse(text).unwrap();
+        assert_eq!(cfg.records.len(), 1);
+        assert_eq!(cfg.records[0].ip, Ipv4Addr::new(10, 0, 0, 1));
     }
 }

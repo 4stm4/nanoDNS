@@ -12,7 +12,7 @@ A single binary, written in pure Rust `std`, with **zero external dependencies**
 
 ## What it does
 
-`nanodns` listens for UDP DNS queries and:
+`nanodns` listens for UDP and TCP DNS queries and:
 
 - serves A records for a configurable local zone (e.g. `.lan`);
 - resolves the router/gateway name (e.g. `router.lan`);
@@ -92,16 +92,17 @@ lines are ignored. See [`config.example`](config.example).
 
 | Key           | Purpose                                                           |
 |---------------|-------------------------------------------------------------------|
-| `listen`      | UDP address and port (`0.0.0.0:5353`)                             |
+| `listen`      | UDP and TCP address and port (`0.0.0.0:5353`)                     |
 | `domain`      | local zone (`lan`)                                                |
 | `router_name` | router name; `router_name.domain` resolves to `router_ip`         |
 | `router_ip`   | router IPv4                                                        |
 | `upstream`    | upstream DNS (multiple lines allowed, tried in order)             |
+| `upstream_file` | optional file with DHCP-provided DNS IPs or `ip:port` (hot-reloaded) |
 | `lease_file`  | path to the DHCP lease file                                       |
 | `cache`       | `true`/`false` — enable the response cache                        |
 | `cache_max_entries` | max number of cached entries (default 1024)                 |
 | `cache_ttl`   | cache entry TTL in seconds (default 60)                           |
-| `max_inflight`| max concurrent requests / worker threads (default 64)             |
+| `max_inflight`| max concurrent requests / worker threads per transport (default 64) |
 | `block_file`  | path to a domain blocklist (ad/tracking blocking)                 |
 | `block_response` | answer for blocked domains: an IP (default `0.0.0.0`) or `NXDOMAIN` |
 | `captive`     | `true`/`false` — captive mode                                     |
@@ -156,12 +157,12 @@ O(1) lookups.
 ## Resolution order
 
 1. captive mode (if enabled);
-2. `router_name.domain`;
-3. static records from the config;
+2. static records from the config (can override `router_name.domain` IP/TTL);
+3. `router_name.domain`;
 4. leases from the lease file;
-5. blocklist (blocked → sinkhole IP / NXDOMAIN);
+5. blocklist (blocked → sinkhole IP / NXDOMAIN; non-A with sinkhole IP → NODATA);
 6. cache (if enabled);
-7. forward to upstream;
+7. forward to upstream (`upstream_file` if present and non-empty, else `upstream`);
 8. otherwise SERVFAIL (upstream unreachable) / NXDOMAIN (local zone, no record).
 
 ## Captive mode
@@ -170,16 +171,16 @@ When `captive=true`, **every** A/IN query returns `captive_ip` (handy for a
 captive portal page). Queries that are **not A** or **not IN** are **forwarded**
 to upstream (a simple choice instead of returning NOTIMP).
 
-## Current limitations (v0.3)
+## Current limitations (v0.4)
 
-- one question per packet only;
-- only A records are served locally;
+- one question per packet only (`FORMERR` otherwise);
+- only A records are served locally (other IN queries in the local zone return
+  `NODATA` / `NXDOMAIN` locally without forwarding);
 - name compression is **not** supported in the question; upstream responses are
   proxied as-is (we do not parse their compression);
-- no TCP DNS (UDP only; large answers are not split with TC);
 - no DNSSEC;
 - no DoH/DoT;
-- no local IPv6/AAAA (AAAA is forwarded upstream);
+- no local IPv6/AAAA (non-local AAAA is forwarded upstream);
 - the cache is simple (no LRU): bounded by `cache_max_entries`, evicting
   arbitrary entries when full, with a fixed `cache_ttl`;
 - the config is `key=value`, not TOML/JSON.
@@ -197,7 +198,7 @@ nanodns/
    ├─ main.rs      # CLI, config loading, startup
    ├─ config.rs    # key=value parser
    ├─ dns.rs       # DNS packet parsing/building
-   ├─ server.rs    # UDP loop
+   ├─ server.rs    # UDP/TCP listeners
    ├─ resolver.rs  # answer-selection logic
    ├─ leases.rs    # DHCP lease reading
    ├─ blocklist.rs # domain blocking (ad/tracking)
@@ -213,6 +214,6 @@ nanodns/
 
 nanoDNS listens on the configured address and port using both transports.
 It also forwards TCP queries and retries truncated UDP upstream replies over
-TCP. Set `upstream_file=/run/nanodhcp/eth0.dns` to use DHCP-provided IPv4
-resolvers, one per line. The configured `upstream` values are used when the
-file is missing or empty.
+TCP. Set `upstream_file=/run/nanodhcp/eth0.dns` to use DHCP-provided resolvers
+(IP addresses or `ip:port`, one per line; hot-reloaded by mtime). The configured
+`upstream` values are used when the file is missing or empty.

@@ -53,22 +53,25 @@ impl Cache {
 
     /// Положить сырой ответ в кэш с настроенным TTL.
     ///
-    /// Перед вставкой удаляются протухшие записи; при переполнении вытесняются
-    /// произвольные записи (без LRU — достаточно для роутера).
+    /// Протухшие записи чистятся при достижении лимита; при переполнении
+    /// вытесняются произвольные записи (без LRU — достаточно для роутера).
     pub fn put(&mut self, name: &str, qtype: u16, qclass: u16, response: Vec<u8>) {
         if !self.enabled {
             return;
         }
-        self.cleanup_expired();
-        while self.entries.len() >= self.max_entries {
-            // Удаляем произвольную запись, чтобы не превысить лимит.
-            let Some(key) = self.entries.keys().next().cloned() else {
-                break;
-            };
-            self.entries.remove(&key);
+        let key = Self::key(name, qtype, qclass);
+        if !self.entries.contains_key(&key) && self.entries.len() >= self.max_entries {
+            self.cleanup_expired();
+            while self.entries.len() >= self.max_entries {
+                // Удаляем произвольную запись, чтобы не превысить лимит.
+                let Some(evict) = self.entries.keys().next().cloned() else {
+                    break;
+                };
+                self.entries.remove(&evict);
+            }
         }
         self.entries.insert(
-            Self::key(name, qtype, qclass),
+            key,
             CacheEntry {
                 response,
                 expires_at: Instant::now() + self.ttl,
@@ -124,5 +127,15 @@ mod tests {
         c.put("c.lan", 1, 1, vec![3]);
         // Лимит = 2, поэтому записей не больше двух.
         assert!(c.entries.len() <= 2);
+    }
+
+    #[test]
+    fn updating_existing_key_at_capacity_does_not_evict_other() {
+        let mut c = Cache::new(true, 2, 60);
+        c.put("a.lan", 1, 1, vec![1]);
+        c.put("b.lan", 1, 1, vec![2]);
+        c.put("a.lan", 1, 1, vec![10]);
+        assert_eq!(c.get("a.lan", 1, 1), Some(vec![10]));
+        assert_eq!(c.get("b.lan", 1, 1), Some(vec![2]));
     }
 }

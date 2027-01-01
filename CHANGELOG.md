@@ -5,6 +5,45 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- DNS over TCP listener and upstream TCP forwarding with automatic fallback on
+  truncated (`TC=1`) UDP replies and oversized UDP replies (`> 4096` bytes).
+- `upstream_file` support for DHCP-provided DNS servers (bare IPs or `ip:port`,
+  hot-reloaded by `mtime`, falling back to `upstream` when missing or empty).
+- EDNS0 OPT payload size parsing for UDP responses (512 bytes without EDNS0,
+  clamped to `[512, 4096]` with EDNS0).
+
+### Changed
+- Hot-reload of `leases`, `blocklist`, and `upstream_file` now reads and parses
+  files outside mutex locks and preserves previous state on transient read errors.
+- Local-zone non-A queries return authoritative `NODATA` / `NXDOMAIN` instead of
+  leaking upstream; blocked non-A queries with a sinkhole IP return `NODATA`.
+- Only non-truncated `NOERROR`/`NXDOMAIN` upstream responses are cached.
+- Static `record` entries now override `router_name.domain` IP/TTL; duplicate
+  record names keep the first entry with a warning.
+- `blocklist` wildcards use a `HashSet` with O(labels) lookup and deduplicated
+  rule counts.
+- `config` validates `upstream` entries and booleans strictly, ignores empty
+  `*_file=`/`upstream=` values, and rejects empty record names.
+- `leases` skips malformed `expiry` timestamps instead of treating them as
+  never-expiring and strips trailing dots from hostnames.
+- Runtime logs unified in English; `--config=<path>` and trailing CLI flags are
+  handled cleanly.
+
+### Fixed
+- Fixed off-by-one in max DNS name length validation (now accounts for the root
+  zero byte, max 255 octets on the wire).
+- Validate UDP reply header/ID before retrying over TCP on `TC=1`.
+- Guard `inflight` counters with `Drop`, handle spawn/accept errors safely, add
+  TCP connection lifetime deadline, return `SERVFAIL` on UDP overload instead of
+  blocking the receive loop, return `FORMERR` when `QDCOUNT != 1`, and preserve
+  `AA` when truncating UDP responses.
+- Avoid evicting unrelated cache entries when updating an existing key at
+  capacity, and only sweep expired entries when full.
+- Avoid blocking system DNS lookups for numeric `upstream` entries.
+
 ## [0.4.0]
 
 ### Added

@@ -41,10 +41,10 @@ pub enum DnsError {
 impl std::fmt::Display for DnsError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let s = match self {
-            DnsError::TooShort => "пакет короче заголовка DNS",
-            DnsError::UnexpectedEof => "неожиданный конец пакета",
-            DnsError::BadName => "некорректное доменное имя",
-            DnsError::NoQuestion => "в пакете нет question",
+            DnsError::TooShort => "packet shorter than DNS header",
+            DnsError::UnexpectedEof => "unexpected end of packet",
+            DnsError::BadName => "invalid domain name",
+            DnsError::NoQuestion => "packet contains no question",
         };
         f.write_str(s)
     }
@@ -128,9 +128,9 @@ pub fn parse_name(buf: &[u8], mut pos: usize) -> Result<(String, usize), DnsErro
         if len > 63 {
             return Err(DnsError::BadName);
         }
-        // RFC 1035: всё имя не длиннее 255 октетов.
+        // RFC 1035: всё имя (включая завершающий нулевой байт корня) не длиннее 255 октетов.
         total += len + 1;
-        if total > 255 {
+        if total > 254 {
             return Err(DnsError::BadName);
         }
         let end = pos + len;
@@ -255,6 +255,127 @@ pub fn build_error_response(query: &Query, rcode: u8, authoritative: bool) -> Ve
     out
 }
 
+/// QTYPE OPT (EDNS0, RFC 6891).
+const TYPE_OPT: u16 = 41;
+/// Стандартный лимит UDP-сообщения DNS без EDNS0 (RFC 1035).
+pub const MAX_UDP_STANDARD: usize = 512;
+/// Верхняя граница UDP-ответа, которую согласен отдавать сервер.
+pub const MAX_UDP_EDNS: usize = 4096;
+
+/// Пропустить доменное имя начиная с `pos` (с поддержкой compression-указателей).
+/// Возвращает позицию сразу за именем.
+fn skip_name(buf: &[u8], mut pos: usize) -> Option<usize> {
+    let mut jumped = 0usize;
+    loop {
+        let len = *buf.get(pos)? as usize;
+        if len == 0 {
+            return Some(pos + 1);
+        }
+        if len & 0xC0 == 0xC0 {
+            // Compression-указатель занимает 2 байта и завершает имя.
+            buf.get(pos + 1)?;
+            return Some(pos + 2);
+        }
+        if len & 0xC0 != 0 || len > 63 {
+            return None;
+        }
+        jumped += len + 1;
+        if jumped > 255 {
+            return None;
+        }
+        pos = pos.checked_add(1 + len)?;
+    }
+}
+
+/// Определить максимальный размер UDP-ответа для запроса (512 без EDNS0,
+/// иначе payload size из OPT-записи, ограниченный `[512, 4096]`).
+pub fn udp_response_limit(buf: &[u8]) -> usize {
+    let Ok(header) = parse_header(buf) else {
+        return MAX_UDP_STANDARD;
+    };
+    if header.arcount == 0 {
+        return MAX_UDP_STANDARD;
+    }
+    let mut pos = 12usize;
+    for _ in 0..header.qdcount {
+        let Some(next) = skip_name(buf, pos) else {
+            return MAX_UDP_STANDARD;
+        };
+        let Some(end) = next.checked_add(4) else {
+            return MAX_UDP_STANDARD;
+        };
+        if end > buf.len() {
+            return MAX_UDP_STANDARD;
+        }
+        pos = end;
+    }
+    let skip_rrs = header.ancount.saturating_add(header.nscount);
+    for _ in 0..skip_rrs {
+        let Some(next) = skip_name(buf, pos) else {
+            return MAX_UDP_STANDARD;
+        };
+        let rdlen_bytes = buf.get(next + 8..next + 10);
+        let Some(rdlen_bytes) = rdlen_bytes else {
+            return MAX_UDP_STANDARD;
+        };
+        let rdlen = u16::from_be_bytes([rdlen_bytes[0], rdlen_bytes[1]]) as usize;
+        let Some(end) = next.checked_add(10).and_then(|p| p.checked_add(rdlen)) else {
+            return MAX_UDP_STANDARD;
+        };
+        if end > buf.len() {
+            return MAX_UDP_STANDARD;
+        }
+        pos = end;
+    }
+    for _ in 0..header.arcount {
+        let Some(next) = skip_name(buf, pos) else {
+            return MAX_UDP_STANDARD;
+        };
+        let Some(fixed) = buf.get(next..next + 10) else {
+            return MAX_UDP_STANDARD;
+        };
+        let rtype = u16::from_be_bytes([fixed[0], fixed[1]]);
+        let rclass = u16::from_be_bytes([fixed[2], fixed[3]]);
+        let rdlen = u16::from_be_bytes([fixed[8], fixed[9]]) as usize;
+        let Some(end) = next.checked_add(10).and_then(|p| p.checked_add(rdlen)) else {
+            return MAX_UDP_STANDARD;
+        };
+        if end > buf.len() {
+            return MAX_UDP_STANDARD;
+        }
+        if rtype == TYPE_OPT {
+            return (rclass as usize).clamp(MAX_UDP_STANDARD, MAX_UDP_EDNS);
+        }
+        pos = end;
+    }
+    MAX_UDP_STANDARD
+}
+
+/// Прочитать ровно одно DNS-сообщение с префиксом длины (RFC 1035).
+pub fn read_tcp_frame(reader: &mut impl std::io::Read) -> std::io::Result<Vec<u8>> {
+    let mut prefix = [0; 2];
+    reader.read_exact(&mut prefix)?;
+    let length = u16::from_be_bytes(prefix) as usize;
+    if length < 12 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "short DNS frame",
+        ));
+    }
+    let mut message = vec![0; length];
+    reader.read_exact(&mut message)?;
+    Ok(message)
+}
+
+/// Записать DNS-сообщение с 2-байтовым префиксом длины (одним буфером).
+pub fn write_tcp_frame(writer: &mut impl std::io::Write, message: &[u8]) -> std::io::Result<()> {
+    let length = u16::try_from(message.len()).map_err(std::io::Error::other)?;
+    let mut frame = Vec::with_capacity(2 + message.len());
+    frame.extend_from_slice(&length.to_be_bytes());
+    frame.extend_from_slice(message);
+    writer.write_all(&frame)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -310,7 +431,7 @@ mod tests {
     fn reject_too_long_label() {
         // Метка длиной 64 (> 63) недопустима.
         let mut buf = vec![64u8];
-        buf.extend(std::iter::repeat(b'a').take(64));
+        buf.extend(std::iter::repeat_n(b'a', 64));
         buf.push(0);
         assert!(matches!(parse_name(&buf, 0), Err(DnsError::BadName)));
     }
@@ -362,26 +483,66 @@ mod tests {
         assert_eq!((flags & 0x000F) as u8, RCODE_NXDOMAIN);
         assert_eq!(flags & 0x0400, 0x0400); // AA=1
     }
-}
 
-/// Read exactly one RFC 1035 length-prefixed DNS message.
-pub fn read_tcp_frame(reader: &mut impl std::io::Read) -> std::io::Result<Vec<u8>> {
-    let mut prefix = [0; 2];
-    reader.read_exact(&mut prefix)?;
-    let length = u16::from_be_bytes(prefix) as usize;
-    if length < 12 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "short DNS frame",
-        ));
+    #[test]
+    fn max_domain_name_length_counts_root_byte() {
+        // 63 + 1 + 63 + 1 + 63 + 1 + 61 + 1 (root) = 254 (валидно),
+        // + 1 байт = 255 (на проводе 256, невалидно).
+        let build_name = |last_len: usize| {
+            let mut buf = Vec::new();
+            for _ in 0..3 {
+                buf.push(63);
+                buf.extend(std::iter::repeat_n(b'a', 63));
+            }
+            buf.push(last_len as u8);
+            buf.extend(std::iter::repeat_n(b'b', last_len));
+            buf.push(0);
+            buf
+        };
+        assert!(parse_name(&build_name(61), 0).is_ok()); // 3*64 + 62 = 254 (+ root = 255)
+        assert!(matches!(
+            parse_name(&build_name(62), 0),
+            Err(DnsError::BadName)
+        )); // 3*64 + 63 = 255 (+ root = 256)
     }
-    let mut message = vec![0; length];
-    reader.read_exact(&mut message)?;
-    Ok(message)
-}
 
-pub fn write_tcp_frame(writer: &mut impl std::io::Write, message: &[u8]) -> std::io::Result<()> {
-    let length = u16::try_from(message.len()).map_err(std::io::Error::other)?;
-    writer.write_all(&length.to_be_bytes())?;
-    writer.write_all(message)
+    #[test]
+    fn udp_response_limit_respects_edns0() {
+        let plain = make_query("example.com", TYPE_A);
+        assert_eq!(udp_response_limit(&plain), 512);
+
+        let with_opt = |payload: u16| {
+            let mut q = make_query("example.com", TYPE_A);
+            q[10..12].copy_from_slice(&1u16.to_be_bytes()); // ARCOUNT=1
+            q.push(0); // root name
+            q.extend_from_slice(&TYPE_OPT.to_be_bytes());
+            q.extend_from_slice(&payload.to_be_bytes()); // UDP payload size in CLASS
+            q.extend_from_slice(&0u32.to_be_bytes()); // TTL / ext RCODE + flags
+            q.extend_from_slice(&0u16.to_be_bytes()); // RDLENGTH=0
+            q
+        };
+        assert_eq!(udp_response_limit(&with_opt(1232)), 1232);
+        assert_eq!(udp_response_limit(&with_opt(256)), 512);
+        assert_eq!(udp_response_limit(&with_opt(8192)), 4096);
+
+        // Битый ARCOUNT=1 без записи должен безопасно вернуть 512.
+        let mut broken = make_query("example.com", TYPE_A);
+        broken[10..12].copy_from_slice(&1u16.to_be_bytes());
+        assert_eq!(udp_response_limit(&broken), 512);
+    }
+
+    #[test]
+    fn tcp_frame_roundtrip_and_errors() {
+        let msg = make_query("router.lan", TYPE_A);
+        let mut wire = Vec::new();
+        write_tcp_frame(&mut wire, &msg).unwrap();
+        assert_eq!(read_tcp_frame(&mut wire.as_slice()).unwrap(), msg);
+
+        let short = [0u8, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let err = read_tcp_frame(&mut short.as_slice()).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        let oversized = vec![0u8; usize::from(u16::MAX) + 1];
+        assert!(write_tcp_frame(&mut Vec::new(), &oversized).is_err());
+    }
 }
