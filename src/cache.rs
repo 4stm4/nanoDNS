@@ -9,8 +9,9 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
 
-/// Upper bound on a single cached response so large TCP answers cannot bloat memory.
-const MAX_CACHED_RESPONSE_BYTES: usize = 4096;
+/// Upper bound on a single cached response so large TCP answers cannot bloat memory
+/// and appending an 11-byte EDNS0 OPT record stays within `MAX_UDP_EDNS`.
+const MAX_CACHED_RESPONSE_BYTES: usize = crate::dns::MAX_UDP_EDNS - 11;
 
 #[derive(Debug, Clone)]
 struct CacheKey {

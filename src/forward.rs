@@ -112,8 +112,9 @@ fn exchange_with_fns(
 
 struct FailoverState {
     last: io::Error,
-    truncated_fallback: Option<(Vec<u8>, bool)>,
+    truncated_fallback: Option<Vec<u8>>,
     servfail_fallback: Option<Vec<u8>>,
+    truncated_servfail_fallback: Option<Vec<u8>>,
 }
 
 impl FailoverState {
@@ -122,6 +123,7 @@ impl FailoverState {
             last: io::Error::new(io::ErrorKind::NotFound, "no DNS upstream configured"),
             truncated_fallback: None,
             servfail_fallback: None,
+            truncated_servfail_fallback: None,
         }
     }
 
@@ -133,18 +135,16 @@ impl FailoverState {
             );
             return None;
         };
+        let is_servfail = rcode == u16::from(dns::RCODE_SERVFAIL);
         if matches!(transport, Transport::Udp) && response[2] & FLAG_TC != 0 {
-            let is_servfail = rcode == u16::from(dns::RCODE_SERVFAIL);
-            match &self.truncated_fallback {
-                None => self.truncated_fallback = Some((response, is_servfail)),
-                Some((_, true)) if !is_servfail => {
-                    self.truncated_fallback = Some((response, false));
-                }
-                Some(_) => {}
+            if is_servfail {
+                self.truncated_servfail_fallback.get_or_insert(response);
+            } else {
+                self.truncated_fallback.get_or_insert(response);
             }
             return None;
         }
-        if rcode == u16::from(dns::RCODE_SERVFAIL) {
+        if is_servfail {
             self.servfail_fallback.get_or_insert(response);
             return None;
         }
@@ -153,8 +153,8 @@ impl FailoverState {
 
     fn finish(self) -> io::Result<Vec<u8>> {
         self.truncated_fallback
-            .map(|(response, _)| response)
             .or(self.servfail_fallback)
+            .or(self.truncated_servfail_fallback)
             .ok_or(self.last)
     }
 }
@@ -196,7 +196,8 @@ pub fn forward_with_resolver(
             );
             break;
         }
-        let addrs = match resolve_one(upstream, total_deadline) {
+        let lookup_deadline = (Instant::now() + UPSTREAM_TIMEOUT).min(total_deadline);
+        let addrs = match resolve_one(upstream, lookup_deadline) {
             Ok(addrs) if !addrs.is_empty() => addrs,
             Ok(_) => {
                 state.last = io::Error::new(
@@ -261,7 +262,9 @@ fn udp(packet: &[u8], address: SocketAddr, total_deadline: Instant) -> io::Resul
         let remaining = dns::remaining_timeout(deadline, "upstream UDP deadline exceeded")?;
         socket.set_read_timeout(Some(remaining))?;
         let length = socket.recv(&mut response)?;
-        if validate_reply(packet, &response[..length]).is_ok() {
+        if validate_reply(packet, &response[..length]).is_ok()
+            && (length > dns::MAX_UDP_EDNS || dns::response_rcode(&response[..length]).is_some())
+        {
             return Ok(response[..length].to_vec());
         }
     }
@@ -532,6 +535,17 @@ mod tests {
         })
         .unwrap();
         assert_eq!(preferred, truncated);
+
+        // Prefer a complete SERVFAIL reply over an earlier truncated SERVFAIL reply.
+        let preferred_sf = forward_with_fn(&req, &upstreams, Transport::Udp, |_, addr, _| {
+            if addr == upstreams[0] {
+                Ok(truncated_sf.clone())
+            } else {
+                Ok(servfail.clone())
+            }
+        })
+        .unwrap();
+        assert_eq!(preferred_sf, servfail);
     }
 
     #[test]
@@ -568,7 +582,9 @@ mod tests {
         let upstreams = vec!["1.1.1.1:53".to_string(), "never.invalid:53".to_string()];
         let mut calls = Vec::new();
         let err = forward_with_resolver(&req, &upstreams, Transport::Tcp, |u, deadline| {
-            assert!(deadline > Instant::now());
+            let now = Instant::now();
+            assert!(deadline > now);
+            assert!(deadline <= now + UPSTREAM_TIMEOUT);
             calls.push(u.to_string());
             Err(io::Error::new(io::ErrorKind::NotFound, "offline"))
         })

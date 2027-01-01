@@ -48,7 +48,11 @@ pub fn parse(text: &str) -> HashMap<String, Lease> {
             continue;
         };
         let hostname = fields[2].trim_end_matches('.').to_ascii_lowercase();
-        if hostname.is_empty() || hostname == "*" {
+        if hostname.is_empty()
+            || hostname == "*"
+            || hostname.contains('.')
+            || !crate::dns::is_valid_domain_name(&hostname)
+        {
             continue;
         }
         // expiry is optional (omitted = 0 / never); skip malformed values.
@@ -145,5 +149,18 @@ aa:bb:cc:dd:ee:ff 192.168.4.10 badexp not-a-timestamp
         let map = parse(text);
         assert_eq!(map.len(), 1);
         assert!(map.contains_key("good"));
+    }
+
+    #[test]
+    fn invalid_and_dotted_hostnames_skipped() {
+        let text = "\
+aa:bb:cc:dd:ee:ff 192.168.4.10 sub.host 0
+11:22:33:44:55:66 192.168.4.11 -bad 0
+22:33:44:55:66:77 192.168.4.12 bad_name! 0
+33:44:55:66:77:88 192.168.4.13 valid-host 0
+";
+        let map = parse(text);
+        assert_eq!(map.len(), 1);
+        assert!(map.contains_key("valid-host"));
     }
 }

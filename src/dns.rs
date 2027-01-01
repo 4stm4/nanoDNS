@@ -291,10 +291,13 @@ fn skip_name(buf: &[u8], mut pos: usize) -> Option<usize> {
         }
         if len & 0xC0 == 0xC0 {
             // A compression pointer occupies 2 bytes, terminates the name,
-            // and must refer strictly backward inside the message header/body.
+            // and must refer strictly backward to a valid domain name.
             let lo = *buf.get(pos + 1)? as usize;
             let target = ((len & 0x3F) << 8) | lo;
             if target < 12 || target >= name_start {
+                return None;
+            }
+            if !validate_name_target(buf, target, jumped) {
                 return None;
             }
             return Some(pos + 2);
@@ -311,6 +314,46 @@ fn skip_name(buf: &[u8], mut pos: usize) -> Option<usize> {
     }
 }
 
+/// Validate a compression pointer target without allocating or looping.
+fn validate_name_target(buf: &[u8], mut pos: usize, mut total: usize) -> bool {
+    let mut limit = pos;
+    loop {
+        let Some(&raw_len) = buf.get(pos) else {
+            return false;
+        };
+        let len = raw_len as usize;
+        if len == 0 {
+            return true;
+        }
+        if len & 0xC0 == 0xC0 {
+            let Some(&lo) = buf.get(pos + 1) else {
+                return false;
+            };
+            let target = ((len & 0x3F) << 8) | lo as usize;
+            if target < 12 || target >= limit {
+                return false;
+            }
+            limit = target;
+            pos = target;
+            continue;
+        }
+        if len & 0xC0 != 0 || len > 63 {
+            return false;
+        }
+        total += len + 1;
+        if total > 254 {
+            return false;
+        }
+        let Some(next) = pos.checked_add(1 + len) else {
+            return false;
+        };
+        if next > buf.len() {
+            return false;
+        }
+        pos = next;
+    }
+}
+
 /// EDNS0 option code for Client Subnet (RFC 7871).
 const EDNS_OPT_ECS: u16 = 8;
 
@@ -324,21 +367,25 @@ struct OptRecord {
     has_ecs: bool,
 }
 
-/// Return true when an OPT RDATA slice contains a well-formed EDNS Client Subnet option.
-fn opt_rdata_has_ecs(mut rdata: &[u8]) -> bool {
-    while rdata.len() >= 4 {
+/// Validate OPT RDATA option TLVs and return whether an EDNS Client Subnet option is present.
+fn parse_opt_rdata_has_ecs(mut rdata: &[u8]) -> Result<bool, ()> {
+    let mut has_ecs = false;
+    while !rdata.is_empty() {
+        if rdata.len() < 4 {
+            return Err(());
+        }
         let code = u16::from_be_bytes([rdata[0], rdata[1]]);
         let len = u16::from_be_bytes([rdata[2], rdata[3]]) as usize;
         rdata = &rdata[4..];
         if len > rdata.len() {
-            return false;
+            return Err(());
         }
         if code == EDNS_OPT_ECS {
-            return true;
+            has_ecs = true;
         }
         rdata = &rdata[len..];
     }
-    false
+    Ok(has_ecs)
 }
 
 /// Result of inspecting the Additional section for an EDNS0 OPT record.
@@ -421,7 +468,7 @@ fn walk_opt_span(buf: &[u8]) -> Result<(Option<OptSpan>, usize), ()> {
                     ext_rcode,
                     version,
                     dnssec_ok,
-                    has_ecs: opt_rdata_has_ecs(&buf[fixed_end..end]),
+                    has_ecs: parse_opt_rdata_has_ecs(&buf[fixed_end..end])?,
                 },
                 start: name_start,
                 end,
@@ -479,6 +526,7 @@ pub fn udp_response_limit(buf: &[u8]) -> usize {
 }
 
 /// Return true when `buf` carries a valid EDNS0 (version 0) OPT record.
+#[cfg(test)]
 pub fn has_edns(buf: &[u8]) -> bool {
     matches!(inspect_opt(buf), OptStatus::Version0 { .. })
 }
@@ -543,18 +591,20 @@ pub fn rewrite_question_name(response: &mut [u8], query: &[u8]) {
     response[12..pos].copy_from_slice(&query[12..pos]);
 }
 
-/// Validate `buf` in a single pass, returning its full RCODE and a cache-safe copy without any
-/// trailing EDNS0 OPT record.
+/// Validate `buf` in a single pass, returning its full RCODE, whether its OPT record carries
+/// an EDNS Client Subnet option, and a cache-safe copy without any trailing EDNS0 OPT record.
 ///
 /// Returns `None` when the message has trailing bytes past the last section,
 /// any section or OPT record is malformed, carries a non-trailing OPT record
 /// (whose removal could invalidate compression offsets), or carries an OPT record
 /// with non-zero version or extended RCODE.
-pub fn strip_trailing_opt_with_rcode(buf: &[u8]) -> Option<(u16, Vec<u8>)> {
+pub fn strip_trailing_opt_with_rcode(buf: &[u8]) -> Option<(u16, bool, Vec<u8>)> {
     let (found, _) = walk_opt_span(buf).ok()?;
     let header = parse_header(buf).ok()?;
     let low = header.flags & 0x000F;
-    let high = found.map_or(0, |span| u16::from(span.opt.ext_rcode));
+    let (high, has_ecs) = found.map_or((0, false), |span| {
+        (u16::from(span.opt.ext_rcode), span.opt.has_ecs)
+    });
     let rcode = (high << 4) | low;
     let stripped = match found {
         None => buf.to_vec(),
@@ -569,12 +619,12 @@ pub fn strip_trailing_opt_with_rcode(buf: &[u8]) -> Option<(u16, Vec<u8>)> {
         }
         Some(_) => return None,
     };
-    Some((rcode, stripped))
+    Some((rcode, has_ecs, stripped))
 }
 
 #[cfg(test)]
 pub fn strip_trailing_opt(buf: &[u8]) -> Option<Vec<u8>> {
-    strip_trailing_opt_with_rcode(buf).map(|(_, out)| out)
+    strip_trailing_opt_with_rcode(buf).map(|(_, _, out)| out)
 }
 
 /// Append a root-owned EDNS0 OPT record (version 0, no options) when no OPT record exists.
@@ -598,11 +648,18 @@ pub fn append_edns_opt(response: &mut Vec<u8>, payload_size: u16, ext_rcode: u8,
     response.extend_from_slice(&0u16.to_be_bytes()); // RDLENGTH 0
 }
 
-/// Echo a minimal EDNS0 OPT record on locally built responses to EDNS0 queries.
-pub fn maybe_append_edns_opt(query_bytes: &[u8], response: &mut Vec<u8>) {
-    if has_edns(query_bytes) {
-        append_edns_opt(response, MAX_UDP_EDNS as u16, 0, false);
+/// Echo a minimal EDNS0 OPT record on locally built responses for an already-inspected query,
+/// preserving the client's DO bit.
+pub fn append_edns_opt_for_status(status: OptStatus, response: &mut Vec<u8>) {
+    if let OptStatus::Version0 { dnssec_ok, .. } = status {
+        append_edns_opt(response, MAX_UDP_EDNS as u16, 0, dnssec_ok);
     }
+}
+
+/// Echo a minimal EDNS0 OPT record on locally built responses to EDNS0 queries.
+#[cfg(test)]
+pub fn maybe_append_edns_opt(query_bytes: &[u8], response: &mut Vec<u8>) {
+    append_edns_opt_for_status(inspect_opt(query_bytes), response);
 }
 
 /// Return the full response RCODE including the upper 8 bits from an EDNS0 OPT record.
@@ -924,6 +981,7 @@ mod tests {
         maybe_append_edns_opt(&query, &mut resp);
         assert_eq!(u16::from_be_bytes([resp[10], resp[11]]), 1);
         assert!(has_edns(&resp));
+        assert!(has_edns_do(&resp));
     }
 
     #[test]
@@ -1008,8 +1066,8 @@ mod tests {
         with_opt.extend_from_slice(&TYPE_OPT.to_be_bytes());
         with_opt.extend_from_slice(&1232u16.to_be_bytes());
         with_opt.extend_from_slice(&[0, 0, 0x80, 0]); // DO=1
-        with_opt.extend_from_slice(&4u16.to_be_bytes());
-        with_opt.extend_from_slice(&[1, 2, 3, 4]); // arbitrary EDNS option bytes
+        with_opt.extend_from_slice(&8u16.to_be_bytes());
+        with_opt.extend_from_slice(&[0, 10, 0, 4, 1, 2, 3, 4]); // valid EDNS Cookie TLV
         let stripped = strip_trailing_opt(&with_opt).unwrap();
         assert_eq!(u16::from_be_bytes([stripped[10], stripped[11]]), 0);
         assert!(!has_edns(&stripped));
@@ -1106,6 +1164,67 @@ mod tests {
         valid_ptr.extend_from_slice(&4u16.to_be_bytes());
         valid_ptr.extend_from_slice(&[1, 2, 3, 4]);
         assert_eq!(inspect_opt(&valid_ptr), OptStatus::Absent);
+
+        // Backward pointer targeting the middle of a label (invalid length byte 'e' = 101) fails.
+        let mut ptr_mid_label = make_query("example.com", TYPE_A);
+        ptr_mid_label[6..8].copy_from_slice(&1u16.to_be_bytes());
+        ptr_mid_label.extend_from_slice(&[0xC0, 0x0D]);
+        ptr_mid_label.extend_from_slice(&TYPE_A.to_be_bytes());
+        ptr_mid_label.extend_from_slice(&CLASS_IN.to_be_bytes());
+        ptr_mid_label.extend_from_slice(&60u32.to_be_bytes());
+        ptr_mid_label.extend_from_slice(&4u16.to_be_bytes());
+        ptr_mid_label.extend_from_slice(&[1, 2, 3, 4]);
+        assert_eq!(inspect_opt(&ptr_mid_label), OptStatus::Malformed);
+
+        // Chained backward compression pointers (RR2 -> RR1 -> QNAME) succeed.
+        let mut chained_ptr = valid_ptr.clone();
+        chained_ptr[6..8].copy_from_slice(&2u16.to_be_bytes());
+        let rr1_name_offset = 29u16; // header (12) + qname (13) + qtype/qclass (4)
+        chained_ptr.extend_from_slice(&[1, b'a']);
+        chained_ptr.extend_from_slice(&(0xC000u16 | rr1_name_offset).to_be_bytes());
+        chained_ptr.extend_from_slice(&TYPE_A.to_be_bytes());
+        chained_ptr.extend_from_slice(&CLASS_IN.to_be_bytes());
+        chained_ptr.extend_from_slice(&60u32.to_be_bytes());
+        chained_ptr.extend_from_slice(&4u16.to_be_bytes());
+        chained_ptr.extend_from_slice(&[5, 6, 7, 8]);
+        assert_eq!(inspect_opt(&chained_ptr), OptStatus::Absent);
+    }
+
+    #[test]
+    fn inspect_opt_rejects_malformed_opt_rdata_tlvs() {
+        let with_rdata = |rdata: &[u8]| {
+            let mut q = make_query("example.com", TYPE_A);
+            q[10..12].copy_from_slice(&1u16.to_be_bytes());
+            q.push(0);
+            q.extend_from_slice(&TYPE_OPT.to_be_bytes());
+            q.extend_from_slice(&1232u16.to_be_bytes());
+            q.extend_from_slice(&[0, 0, 0, 0]);
+            q.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+            q.extend_from_slice(rdata);
+            q
+        };
+
+        // Trailing 1..3 bytes that cannot form a TLV header.
+        assert_eq!(inspect_opt(&with_rdata(&[0, 8])), OptStatus::Malformed);
+        // Truncated ECS option length exceeding remaining RDATA.
+        assert_eq!(
+            inspect_opt(&with_rdata(&[0, 8, 0, 10, 0, 1, 24])),
+            OptStatus::Malformed
+        );
+        // Valid ECS option followed by trailing garbage byte.
+        assert_eq!(
+            inspect_opt(&with_rdata(&[0, 8, 0, 4, 0, 1, 0, 0, 0xFF])),
+            OptStatus::Malformed
+        );
+        // Valid ECS option passes and reports has_ecs = true.
+        assert_eq!(
+            inspect_opt(&with_rdata(&[0, 8, 0, 4, 0, 1, 0, 0])),
+            OptStatus::Version0 {
+                payload_size: 1232,
+                dnssec_ok: false,
+                has_ecs: true,
+            }
+        );
     }
 
     #[test]

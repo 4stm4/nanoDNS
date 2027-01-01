@@ -191,8 +191,9 @@ instead of returning NOTIMP).
 - no DoH/DoT;
 - no local IPv6/AAAA (non-local AAAA is forwarded upstream);
 - the cache is simple (no LRU): bounded by `cache_max_entries` (evicting
-  arbitrary entries when full), with a fixed `cache_ttl` and a 4096-byte cap per
-  cached response; queries with `RD=0` or `CD=1` bypass the cache, and the
+  arbitrary entries when full), with a fixed `cache_ttl` and a 4085-byte cap per
+  cached response (so appending an 11-byte EDNS0 OPT stays within 4096 bytes);
+  queries with `RD=0` or `CD=1` bypass the cache, and the
   EDNS0 `DO` and header `AD` bits are part of the cache key;
 - the config is `key=value`, not TOML/JSON.
 

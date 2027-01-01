@@ -228,8 +228,10 @@ fn cacheable_response(resp: &[u8]) -> Option<Vec<u8>> {
     if !ra && !aa && ancount == 0 {
         return None;
     }
-    let (rcode, stripped) = dns::strip_trailing_opt_with_rcode(resp)?;
-    if rcode != u16::from(dns::RCODE_NOERROR) && rcode != u16::from(dns::RCODE_NXDOMAIN) {
+    let (rcode, has_ecs, stripped) = dns::strip_trailing_opt_with_rcode(resp)?;
+    if has_ecs
+        || (rcode != u16::from(dns::RCODE_NOERROR) && rcode != u16::from(dns::RCODE_NXDOMAIN))
+    {
         return None;
     }
     Some(stripped)
@@ -241,8 +243,8 @@ fn should_cache_response(resp: &[u8]) -> bool {
 }
 
 /// Echo an EDNS0 OPT record when the client sent an EDNS0 query.
-fn finish_local(raw: &[u8], mut response: Vec<u8>) -> Vec<u8> {
-    dns::maybe_append_edns_opt(raw, &mut response);
+fn finish_local(opt_status: dns::OptStatus, mut response: Vec<u8>) -> Vec<u8> {
+    dns::append_edns_opt_for_status(opt_status, &mut response);
     response
 }
 
@@ -670,7 +672,12 @@ impl Resolver {
     /// Resolve a query from local data, blocklist, or cache without any upstream network I/O.
     ///
     /// Returns `None` when the query must be forwarded upstream.
-    pub fn resolve_local_or_cached(&self, query: &Query, raw: &[u8]) -> Option<Vec<u8>> {
+    pub fn resolve_local_or_cached(
+        &self,
+        query: &Query,
+        raw: &[u8],
+        opt_status: dns::OptStatus,
+    ) -> Option<Vec<u8>> {
         let name = query.question.name.as_str();
         let qtype = query.question.qtype;
         let qclass = query.question.qclass;
@@ -685,11 +692,11 @@ impl Resolver {
                     log_info!("resolve: captive {} -> {}", name, self.config.captive_ip);
                 }
                 return Some(finish_local(
-                    raw,
+                    opt_status,
                     dns::build_a_response(query, self.config.captive_ip, 60, true),
                 ));
             }
-            return self.lookup_cache(query, raw);
+            return self.lookup_cache(query, raw, opt_status);
         }
 
         // 2-4. Local records (authoritative). Local entries beat the blocklist
@@ -700,14 +707,14 @@ impl Resolver {
                     log_info!("resolve: local {} -> {}", name, ip);
                 }
                 return Some(finish_local(
-                    raw,
+                    opt_status,
                     dns::build_a_response(query, ip, ttl, true),
                 ));
             }
             // Return NODATA for non-A queries on existing local names so
             // AAAA/TXT queries do not leak upstream.
             return Some(finish_local(
-                raw,
+                opt_status,
                 dns::build_error_response(query, dns::RCODE_NOERROR, true),
             ));
         }
@@ -726,7 +733,7 @@ impl Resolver {
                 // leak upstream or trigger negative NXDOMAIN caching for A.
                 BlockResponse::Ip(_) => dns::build_error_response(query, dns::RCODE_NOERROR, true),
             };
-            return Some(finish_local(raw, resp));
+            return Some(finish_local(opt_status, resp));
         }
 
         // 6. Unknown name in the local zone -> authoritative NXDOMAIN.
@@ -735,29 +742,40 @@ impl Resolver {
                 log_info!("resolve: NXDOMAIN {} (local zone, no record)", name);
             }
             return Some(finish_local(
-                raw,
+                opt_status,
                 dns::build_error_response(query, dns::RCODE_NXDOMAIN, true),
             ));
         }
 
         // 7. Cache lookup (only when RD=1 and CD=0).
-        self.lookup_cache(query, raw)
+        self.lookup_cache(query, raw, opt_status)
     }
 
     /// Resolve a query and return raw wire response bytes.
     ///
     /// `raw` is the original query packet forwarded verbatim to upstreams.
-    pub fn resolve(&self, query: &Query, raw: &[u8], transport: Transport) -> Vec<u8> {
-        self.resolve_local_or_cached(query, raw)
-            .unwrap_or_else(|| self.forward_or_servfail(query, raw, transport))
+    pub fn resolve(
+        &self,
+        query: &Query,
+        raw: &[u8],
+        opt_status: dns::OptStatus,
+        transport: Transport,
+    ) -> Vec<u8> {
+        self.resolve_local_or_cached(query, raw, opt_status)
+            .unwrap_or_else(|| self.forward_or_servfail(query, raw, opt_status, transport))
     }
 
     /// Look up a cacheable query, rewrite ID/RD/AD/qname casing, and echo a bare OPT for EDNS0 clients.
-    fn lookup_cache(&self, query: &Query, raw: &[u8]) -> Option<Vec<u8>> {
+    fn lookup_cache(
+        &self,
+        query: &Query,
+        raw: &[u8],
+        opt_status: dns::OptStatus,
+    ) -> Option<Vec<u8>> {
         if !self.cache_enabled() || !should_use_cache(query) {
             return None;
         }
-        let (query_has_edns, dnssec_ok, has_ecs) = match dns::inspect_opt(raw) {
+        let (query_has_edns, dnssec_ok, has_ecs) = match opt_status {
             dns::OptStatus::Version0 {
                 dnssec_ok, has_ecs, ..
             } => (true, dnssec_ok, has_ecs),
@@ -796,11 +814,11 @@ impl Resolver {
         Some(cached)
     }
 
-    fn maybe_cache_response(&self, query: &Query, raw: &[u8], resp: &[u8]) {
+    fn maybe_cache_response(&self, query: &Query, opt_status: dns::OptStatus, resp: &[u8]) {
         if !self.cache_enabled() || !should_use_cache(query) {
             return;
         }
-        let (dnssec_ok, has_ecs) = match dns::inspect_opt(raw) {
+        let (dnssec_ok, has_ecs) = match opt_status {
             dns::OptStatus::Version0 {
                 dnssec_ok, has_ecs, ..
             } => (dnssec_ok, has_ecs),
@@ -826,7 +844,13 @@ impl Resolver {
     /// Forward upstream and cache eligible responses; return SERVFAIL on failure.
     ///
     /// Network I/O runs with no locks held; the cache mutex is only acquired for insertion.
-    pub fn forward_or_servfail(&self, query: &Query, raw: &[u8], transport: Transport) -> Vec<u8> {
+    pub fn forward_or_servfail(
+        &self,
+        query: &Query,
+        raw: &[u8],
+        opt_status: dns::OptStatus,
+        transport: Transport,
+    ) -> Vec<u8> {
         let raw_upstreams = self.current_upstreams();
         let result =
             forward::forward_with_resolver(raw, &raw_upstreams, transport, |upstream, deadline| {
@@ -834,14 +858,14 @@ impl Resolver {
             });
         match result {
             Ok(resp) => {
-                self.maybe_cache_response(query, raw, &resp);
+                self.maybe_cache_response(query, opt_status, &resp);
                 resp
             }
             Err(e) => {
                 log_err!("resolve: SERVFAIL {}: {}", query.question.name, e);
                 // SERVFAIL is not authoritative.
                 finish_local(
-                    raw,
+                    opt_status,
                     dns::build_error_response(query, dns::RCODE_SERVFAIL, false),
                 )
             }
@@ -918,7 +942,12 @@ mod tests {
     #[test]
     fn resolve_router() {
         let r = Resolver::new(base_config());
-        let resp = r.resolve(&query("router.lan", TYPE_A), &[], Transport::Udp);
+        let resp = r.resolve(
+            &query("router.lan", TYPE_A),
+            &[],
+            dns::OptStatus::Absent,
+            Transport::Udp,
+        );
         assert_eq!(answer_ip(&resp), Ipv4Addr::new(192, 168, 4, 1));
         // Local answer must be authoritative.
         let flags = u16::from_be_bytes([resp[2], resp[3]]);
@@ -928,7 +957,12 @@ mod tests {
     #[test]
     fn resolve_static_record() {
         let r = Resolver::new(base_config());
-        let resp = r.resolve(&query("admin.lan", TYPE_A), &[], Transport::Udp);
+        let resp = r.resolve(
+            &query("admin.lan", TYPE_A),
+            &[],
+            dns::OptStatus::Absent,
+            Transport::Udp,
+        );
         assert_eq!(answer_ip(&resp), Ipv4Addr::new(192, 168, 4, 5));
     }
 
@@ -936,7 +970,12 @@ mod tests {
     fn resolve_lease_hostname() {
         let r = Resolver::new(base_config());
         insert_lease(&r, "phone", Ipv4Addr::new(192, 168, 4, 23), 0);
-        let resp = r.resolve(&query("phone.lan", TYPE_A), &[], Transport::Udp);
+        let resp = r.resolve(
+            &query("phone.lan", TYPE_A),
+            &[],
+            dns::OptStatus::Absent,
+            Transport::Udp,
+        );
         assert_eq!(answer_ip(&resp), Ipv4Addr::new(192, 168, 4, 23));
     }
 
@@ -945,14 +984,24 @@ mod tests {
         let r = Resolver::new(base_config());
         // expires_at = 1 (in the past) — lease must not resolve.
         insert_lease(&r, "ghostphone", Ipv4Addr::new(192, 168, 4, 99), 1);
-        let resp = r.resolve(&query("ghostphone.lan", TYPE_A), &[], Transport::Udp);
+        let resp = r.resolve(
+            &query("ghostphone.lan", TYPE_A),
+            &[],
+            dns::OptStatus::Absent,
+            Transport::Udp,
+        );
         assert_eq!(rcode(&resp), dns::RCODE_NXDOMAIN);
     }
 
     #[test]
     fn unknown_local_zone_is_nxdomain() {
         let r = Resolver::new(base_config());
-        let resp = r.resolve(&query("ghost.lan", TYPE_A), &[], Transport::Udp);
+        let resp = r.resolve(
+            &query("ghost.lan", TYPE_A),
+            &[],
+            dns::OptStatus::Absent,
+            Transport::Udp,
+        );
         assert_eq!(rcode(&resp), dns::RCODE_NXDOMAIN);
     }
 
@@ -960,7 +1009,12 @@ mod tests {
     fn blocked_domain_returns_sinkhole_ip() {
         let r = Resolver::new(base_config()); // default block_response = 0.0.0.0
         set_blocklist(&r, "ads.doubleclick.net\n");
-        let resp = r.resolve(&query("ads.doubleclick.net", TYPE_A), &[], Transport::Udp);
+        let resp = r.resolve(
+            &query("ads.doubleclick.net", TYPE_A),
+            &[],
+            dns::OptStatus::Absent,
+            Transport::Udp,
+        );
         assert_eq!(answer_ip(&resp), Ipv4Addr::UNSPECIFIED);
     }
 
@@ -970,7 +1024,12 @@ mod tests {
         cfg.block_response = crate::config::BlockResponse::NxDomain;
         let r = Resolver::new(cfg);
         set_blocklist(&r, "*.adserver.com\n");
-        let resp = r.resolve(&query("track.adserver.com", TYPE_A), &[], Transport::Udp);
+        let resp = r.resolve(
+            &query("track.adserver.com", TYPE_A),
+            &[],
+            dns::OptStatus::Absent,
+            Transport::Udp,
+        );
         assert_eq!(rcode(&resp), dns::RCODE_NXDOMAIN);
     }
 
@@ -979,7 +1038,12 @@ mod tests {
         let r = Resolver::new(base_config());
         // admin.lan is present in both static records and the blocklist.
         set_blocklist(&r, "admin.lan\n");
-        let resp = r.resolve(&query("admin.lan", TYPE_A), &[], Transport::Udp);
+        let resp = r.resolve(
+            &query("admin.lan", TYPE_A),
+            &[],
+            dns::OptStatus::Absent,
+            Transport::Udp,
+        );
         assert_eq!(answer_ip(&resp), Ipv4Addr::new(192, 168, 4, 5));
     }
 
@@ -990,7 +1054,12 @@ mod tests {
         cfg.captive_ip = Ipv4Addr::new(10, 0, 0, 1);
         let r = Resolver::new(cfg);
         // Even arbitrary external domains return captive_ip in captive mode.
-        let resp = r.resolve(&query("example.com", TYPE_A), &[], Transport::Udp);
+        let resp = r.resolve(
+            &query("example.com", TYPE_A),
+            &[],
+            dns::OptStatus::Absent,
+            Transport::Udp,
+        );
         assert_eq!(answer_ip(&resp), Ipv4Addr::new(10, 0, 0, 1));
     }
 
@@ -1011,7 +1080,7 @@ mod tests {
             .put("example.com", type_aaaa, CLASS_IN, false, false, cached);
         let mut q = query("example.com", type_aaaa);
         q.header.id = 0x1234;
-        let resp = r.resolve(&q, &[], Transport::Udp);
+        let resp = r.resolve(&q, &[], dns::OptStatus::Absent, Transport::Udp);
         assert_eq!(u16::from_be_bytes([resp[0], resp[1]]), 0x1234);
         assert_eq!(rcode(&resp), dns::RCODE_NOERROR);
     }
@@ -1031,11 +1100,17 @@ mod tests {
 
         let mut rd_zero = query("example.com", TYPE_A);
         rd_zero.header.flags = 0x0000; // RD=0
-        assert!(r.lookup_cache(&rd_zero, &[]).is_none());
+        assert!(
+            r.lookup_cache(&rd_zero, &[], dns::OptStatus::Absent)
+                .is_none()
+        );
 
         let mut cd_one = query("example.com", TYPE_A);
         cd_one.header.flags = 0x0110; // RD=1, CD=1
-        assert!(r.lookup_cache(&cd_one, &[]).is_none());
+        assert!(
+            r.lookup_cache(&cd_one, &[], dns::OptStatus::Absent)
+                .is_none()
+        );
 
         // EDNS0 DO=1 must miss the DO=0 entry.
         let mut do_query = vec![0u8; 12];
@@ -1046,10 +1121,13 @@ mod tests {
         do_query.extend_from_slice(&[0, 0, 0x80, 0]);
         do_query.extend_from_slice(&0u16.to_be_bytes());
         let q = query("example.com", TYPE_A);
-        assert!(r.lookup_cache(&q, &do_query).is_none());
+        assert!(
+            r.lookup_cache(&q, &do_query, dns::inspect_opt(&do_query))
+                .is_none()
+        );
 
         // Normal RD=1, CD=0, DO=0 query hits cache and gets RD=1 rewritten.
-        let hit = r.lookup_cache(&q, &[]).unwrap();
+        let hit = r.lookup_cache(&q, &[], dns::OptStatus::Absent).unwrap();
         assert_eq!(hit[2] & 0x01, 0x01);
     }
 
@@ -1067,12 +1145,22 @@ mod tests {
         let r = Resolver::new(base_config());
         let type_aaaa = 28;
         // Existing local name -> authoritative NODATA.
-        let existing = r.resolve(&query("router.lan", type_aaaa), &[], Transport::Udp);
+        let existing = r.resolve(
+            &query("router.lan", type_aaaa),
+            &[],
+            dns::OptStatus::Absent,
+            Transport::Udp,
+        );
         assert_eq!(rcode(&existing), dns::RCODE_NOERROR);
         assert_eq!(u16::from_be_bytes([existing[6], existing[7]]), 0);
         assert_eq!(existing[2] & 0x04, 0x04);
         // Missing name in local zone -> authoritative NXDOMAIN.
-        let missing = r.resolve(&query("ghost.lan", type_aaaa), &[], Transport::Udp);
+        let missing = r.resolve(
+            &query("ghost.lan", type_aaaa),
+            &[],
+            dns::OptStatus::Absent,
+            Transport::Udp,
+        );
         assert_eq!(rcode(&missing), dns::RCODE_NXDOMAIN);
         assert_eq!(missing[2] & 0x04, 0x04);
     }
@@ -1081,7 +1169,12 @@ mod tests {
     fn blocked_non_a_with_sinkhole_ip_returns_nodata() {
         let r = Resolver::new(base_config());
         set_blocklist(&r, "ads.example.com\n");
-        let resp = r.resolve(&query("ads.example.com", 28), &[], Transport::Udp);
+        let resp = r.resolve(
+            &query("ads.example.com", 28),
+            &[],
+            dns::OptStatus::Absent,
+            Transport::Udp,
+        );
         assert_eq!(rcode(&resp), dns::RCODE_NOERROR);
         assert_eq!(u16::from_be_bytes([resp[6], resp[7]]), 0);
         assert_eq!(resp[2] & 0x04, 0x04);
@@ -1261,13 +1354,13 @@ mod tests {
         upstream_reply.extend_from_slice(&41u16.to_be_bytes());
         upstream_reply.extend_from_slice(&1232u16.to_be_bytes());
         upstream_reply.extend_from_slice(&[0, 0, 0, 0]);
-        upstream_reply.extend_from_slice(&4u16.to_be_bytes());
-        upstream_reply.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        upstream_reply.extend_from_slice(&8u16.to_be_bytes());
+        upstream_reply.extend_from_slice(&[0, 10, 0, 4, 0xDE, 0xAD, 0xBE, 0xEF]); // valid EDNS Cookie TLV
 
-        r.maybe_cache_response(&q, &[], &upstream_reply);
+        r.maybe_cache_response(&q, dns::OptStatus::Absent, &upstream_reply);
 
         // Non-EDNS0 client receives no OPT record.
-        let plain_hit = r.lookup_cache(&q, &[]).unwrap();
+        let plain_hit = r.lookup_cache(&q, &[], dns::OptStatus::Absent).unwrap();
         assert_eq!(u16::from_be_bytes([plain_hit[10], plain_hit[11]]), 0);
         assert!(!dns::has_edns(&plain_hit));
 
@@ -1279,7 +1372,9 @@ mod tests {
         edns_query.extend_from_slice(&1232u16.to_be_bytes());
         edns_query.extend_from_slice(&[0, 0, 0, 0]);
         edns_query.extend_from_slice(&0u16.to_be_bytes());
-        let edns_hit = r.lookup_cache(&q, &edns_query).unwrap();
+        let edns_hit = r
+            .lookup_cache(&q, &edns_query, dns::inspect_opt(&edns_query))
+            .unwrap();
         assert_eq!(u16::from_be_bytes([edns_hit[10], edns_hit[11]]), 1);
         assert!(dns::has_edns(&edns_hit));
         assert!(!edns_hit.windows(4).any(|w| w == [0xDE, 0xAD, 0xBE, 0xEF]));
@@ -1334,17 +1429,22 @@ mod tests {
         reply_mixed[2] = 0x81;
         reply_mixed[3] = 0xA0; // RA=1, AD=1
         let q = query("example.com", TYPE_A);
-        r.maybe_cache_response(&q, &raw_mixed, &reply_mixed);
+        r.maybe_cache_response(&q, dns::inspect_opt(&raw_mixed), &reply_mixed);
 
         let mut raw_lower = raw_mixed.clone();
         raw_lower[12..25].copy_from_slice(b"\x07example\x03com\x00");
-        let hit = r.lookup_cache(&q, &raw_lower).unwrap();
+        let hit = r
+            .lookup_cache(&q, &raw_lower, dns::inspect_opt(&raw_lower))
+            .unwrap();
         assert_eq!(&hit[12..25], b"\x07example\x03com\x00");
         assert_eq!(hit[3] & 0x20, 0); // AD cleared for AD=0 query
 
         let mut q_ad = query("example.com", TYPE_A);
         q_ad.header.flags = 0x0120; // RD=1, AD=1
-        assert!(r.lookup_cache(&q_ad, &raw_lower).is_none());
+        assert!(
+            r.lookup_cache(&q_ad, &raw_lower, dns::inspect_opt(&raw_lower))
+                .is_none()
+        );
 
         // For DO=1, AD=0 queries, preserve AD=1 from the cached upstream response (RFC 6840 §5.7).
         let mut raw_do = raw_lower.clone();
@@ -1361,8 +1461,9 @@ mod tests {
         reply_do.extend_from_slice(&1232u16.to_be_bytes());
         reply_do.extend_from_slice(&[0, 0, 0x80, 0]);
         reply_do.extend_from_slice(&0u16.to_be_bytes());
-        r.maybe_cache_response(&q, &raw_do, &reply_do);
-        let hit_do = r.lookup_cache(&q, &raw_do).unwrap();
+        let do_opt = dns::inspect_opt(&raw_do);
+        r.maybe_cache_response(&q, do_opt, &reply_do);
+        let hit_do = r.lookup_cache(&q, &raw_do, do_opt).unwrap();
         assert_eq!(hit_do[3] & 0x20, 0x20);
     }
 
@@ -1422,13 +1523,21 @@ mod tests {
 
         // ECS (option 8) must neither populate nor hit the shared cache.
         let ecs_query = build_edns_query(8, &[0, 1, 24, 0, 192, 0, 2]);
-        r.maybe_cache_response(&q, &ecs_query, &reply);
-        assert!(r.lookup_cache(&q, &[]).is_none());
+        let ecs_opt = dns::inspect_opt(&ecs_query);
+        r.maybe_cache_response(&q, ecs_opt, &reply);
+        assert!(r.lookup_cache(&q, &[], dns::OptStatus::Absent).is_none());
+
+        // An upstream response carrying ECS must not be cached even for a non-ECS query.
+        let mut ecs_reply = ecs_query.clone();
+        ecs_reply[2..4].copy_from_slice(&0x8180u16.to_be_bytes());
+        r.maybe_cache_response(&q, dns::OptStatus::Absent, &ecs_reply);
+        assert!(r.lookup_cache(&q, &[], dns::OptStatus::Absent).is_none());
 
         // DNS Cookie (option 10) still populates and hits the cache (stripped of OPT).
         let cookie_query = build_edns_query(10, &[1, 2, 3, 4, 5, 6, 7, 8]);
-        r.maybe_cache_response(&q, &cookie_query, &reply);
-        assert!(r.lookup_cache(&q, &cookie_query).is_some());
-        assert!(r.lookup_cache(&q, &ecs_query).is_none());
+        let cookie_opt = dns::inspect_opt(&cookie_query);
+        r.maybe_cache_response(&q, cookie_opt, &reply);
+        assert!(r.lookup_cache(&q, &cookie_query, cookie_opt).is_some());
+        assert!(r.lookup_cache(&q, &ecs_query, ecs_opt).is_none());
     }
 }

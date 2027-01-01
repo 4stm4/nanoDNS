@@ -1,9 +1,9 @@
 //! UDP and TCP listeners sharing the same resolver.
 
+use std::collections::VecDeque;
 use std::io;
 use std::net::{TcpListener, TcpStream, UdpSocket};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -15,12 +15,134 @@ use crate::resolver::Resolver;
 const TCP_TIMEOUT: Duration = Duration::from_secs(4);
 const TCP_CONN_LIFETIME: Duration = Duration::from_secs(30);
 const IO_ERROR_BACKOFF: Duration = Duration::from_millis(50);
+const WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const OVERLOAD_LOG_INTERVAL: Duration = Duration::from_secs(5);
 
-struct InflightGuard(Arc<AtomicUsize>);
+type Job = Box<dyn FnOnce() + Send>;
 
-impl Drop for InflightGuard {
+struct PoolState {
+    queue: VecDeque<Job>,
+    total_workers: usize,
+    idle_workers: usize,
+    shutdown: bool,
+}
+
+/// Bounded lazy worker pool: spawns threads on demand up to `max_workers`,
+/// reuses idle threads across bursts, and retires them after `WORKER_IDLE_TIMEOUT`.
+struct WorkerPool(Arc<WorkerPoolInner>);
+
+struct WorkerPoolInner {
+    state: Mutex<PoolState>,
+    ready: Condvar,
+    max_workers: usize,
+    name: &'static str,
+}
+
+struct WorkerGuard(Arc<WorkerPoolInner>);
+
+impl Drop for WorkerGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        if let Ok(mut state) = self.0.state.lock() {
+            state.total_workers -= 1;
+        }
+    }
+}
+
+impl Drop for WorkerPool {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.0.state.lock() {
+            state.shutdown = true;
+            self.0.ready.notify_all();
+        }
+    }
+}
+
+impl WorkerPool {
+    fn new(max_workers: usize, name: &'static str) -> Self {
+        Self(Arc::new(WorkerPoolInner {
+            state: Mutex::new(PoolState {
+                queue: VecDeque::new(),
+                total_workers: 0,
+                idle_workers: 0,
+                shutdown: false,
+            }),
+            ready: Condvar::new(),
+            max_workers: max_workers.max(1),
+            name,
+        }))
+    }
+
+    fn try_submit(&self, job: impl FnOnce() + Send + 'static) -> io::Result<()> {
+        let mut state = self.0.state.lock().unwrap();
+        if state.shutdown {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "worker pool shut down",
+            ));
+        }
+        if state.idle_workers > state.queue.len() {
+            state.queue.push_back(Box::new(job));
+            self.0.ready.notify_one();
+            return Ok(());
+        }
+        if state.total_workers >= self.0.max_workers {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "worker pool at capacity",
+            ));
+        }
+        state.total_workers += 1;
+        drop(state);
+
+        let inner = Arc::clone(&self.0);
+        let initial_job: Job = Box::new(job);
+        if let Err(error) = thread::Builder::new()
+            .name(self.0.name.into())
+            .spawn(move || {
+                let _guard = WorkerGuard(Arc::clone(&inner));
+                initial_job();
+                inner.worker_loop();
+            })
+        {
+            if let Ok(mut state) = self.0.state.lock() {
+                state.total_workers -= 1;
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+}
+
+impl WorkerPoolInner {
+    fn worker_loop(&self) {
+        loop {
+            let next_job = {
+                let mut state = self.state.lock().unwrap();
+                loop {
+                    if let Some(job) = state.queue.pop_front() {
+                        break Some(job);
+                    }
+                    if state.shutdown {
+                        break None;
+                    }
+                    state.idle_workers += 1;
+                    let (next_state, wait_result) =
+                        self.ready.wait_timeout(state, WORKER_IDLE_TIMEOUT).unwrap();
+                    state = next_state;
+                    state.idle_workers -= 1;
+                    if let Some(job) = state.queue.pop_front() {
+                        break Some(job);
+                    }
+                    if state.shutdown || wait_result.timed_out() {
+                        break None;
+                    }
+                }
+            };
+            match next_job {
+                Some(job) => job(),
+                None => return,
+            }
+        }
     }
 }
 
@@ -32,12 +154,12 @@ pub fn run(config: Config) -> Result<(), Box<dyn std::error::Error>> {
     let resolver = Arc::new(Resolver::new(config));
     resolver.start_reload_thread();
     let tcp_resolver = Arc::clone(&resolver);
-    // Keep independent limits so idle TCP clients cannot starve UDP.
+    // Keep independent pools so idle TCP clients cannot starve UDP.
     thread::Builder::new()
         .name("dns-tcp".into())
         .spawn(move || accept_tcp(tcp, tcp_resolver, max_inflight))?;
 
-    let inflight = Arc::new(AtomicUsize::new(0));
+    let udp_pool = WorkerPool::new(max_inflight, "dns-udp-worker");
     let mut buffer = [0; dns::MAX_UDP_EDNS + 1];
     loop {
         let (length, peer) = match udp.recv_from(&mut buffer) {
@@ -65,34 +187,34 @@ pub fn run(config: Config) -> Result<(), Box<dyn std::error::Error>> {
             send_udp(&udp, &response, peer);
             continue;
         };
-        if let Some(response) = validate_query_edns(&query, bytes) {
+        let opt_status = dns::inspect_opt(bytes);
+        if let Some(response) = validate_query_edns(&query, opt_status) {
             send_udp(&udp, &response, peer);
             continue;
         }
         // Answer local, blocked, and cached queries inline so slow upstreams cannot starve them.
-        if let Some(response) = resolver.resolve_local_or_cached(&query, bytes) {
-            let response = truncate_udp_if_needed(&query, bytes, response);
+        if let Some(response) = resolver.resolve_local_or_cached(&query, bytes, opt_status) {
+            let response = truncate_udp_if_needed(&query, opt_status, response);
             send_udp(&udp, &response, peer);
-            continue;
-        }
-        if inflight.load(Ordering::Relaxed) >= max_inflight {
-            reply_overloaded(&udp, &query, bytes, peer);
             continue;
         }
         let request = bytes.to_vec();
         let worker_query = query.clone();
-        inflight.fetch_add(1, Ordering::Relaxed);
-        let guard = InflightGuard(Arc::clone(&inflight));
         let (worker_resolver, worker_udp) = (Arc::clone(&resolver), Arc::clone(&udp));
-        if let Err(error) = thread::Builder::new().spawn(move || {
-            let _guard = guard;
-            let response =
-                worker_resolver.forward_or_servfail(&worker_query, &request, Transport::Udp);
-            let response = truncate_udp_if_needed(&worker_query, &request, response);
+        if let Err(error) = udp_pool.try_submit(move || {
+            let response = worker_resolver.forward_or_servfail(
+                &worker_query,
+                &request,
+                opt_status,
+                Transport::Udp,
+            );
+            let response = truncate_udp_if_needed(&worker_query, opt_status, response);
             send_udp(&worker_udp, &response, peer);
         }) {
-            log_err!("DNS UDP spawn: {error}");
-            reply_overloaded(&udp, &query, bytes, peer);
+            if error.kind() != io::ErrorKind::WouldBlock {
+                log_err!("DNS UDP worker spawn: {error}");
+            }
+            reply_overloaded(&udp, &query, opt_status, peer);
         }
     }
 }
@@ -103,8 +225,8 @@ fn send_udp(socket: &UdpSocket, response: &[u8], peer: std::net::SocketAddr) {
     }
 }
 
-fn validate_query_edns(query: &dns::Query, bytes: &[u8]) -> Option<Vec<u8>> {
-    match dns::inspect_opt(bytes) {
+fn validate_query_edns(query: &dns::Query, opt_status: dns::OptStatus) -> Option<Vec<u8>> {
+    match opt_status {
         dns::OptStatus::UnsupportedVersion => Some(badvers_response(query)),
         dns::OptStatus::Malformed => {
             Some(dns::build_error_response(query, dns::RCODE_FORMERR, false))
@@ -127,16 +249,17 @@ fn badvers_response(query: &dns::Query) -> Vec<u8> {
 fn reply_overloaded(
     socket: &UdpSocket,
     query: &dns::Query,
-    request: &[u8],
+    opt_status: dns::OptStatus,
     peer: std::net::SocketAddr,
 ) {
     let mut response = dns::build_error_response(query, dns::RCODE_SERVFAIL, false);
-    dns::maybe_append_edns_opt(request, &mut response);
+    dns::append_edns_opt_for_status(opt_status, &mut response);
     send_udp(socket, &response, peer);
 }
 
 fn accept_tcp(listener: TcpListener, resolver: Arc<Resolver>, limit: usize) {
-    let inflight = Arc::new(AtomicUsize::new(0));
+    let tcp_pool = WorkerPool::new(limit, "dns-tcp-worker");
+    let mut last_overload_log: Option<Instant> = None;
     for connection in listener.incoming() {
         let stream = match connection {
             Ok(stream) => stream,
@@ -146,17 +269,20 @@ fn accept_tcp(listener: TcpListener, resolver: Arc<Resolver>, limit: usize) {
                 continue;
             }
         };
-        if inflight.load(Ordering::Relaxed) >= limit {
-            continue;
-        }
-        inflight.fetch_add(1, Ordering::Relaxed);
-        let guard = InflightGuard(Arc::clone(&inflight));
         let resolver = Arc::clone(&resolver);
-        if let Err(error) = thread::Builder::new().spawn(move || {
-            let _guard = guard;
+        if let Err(error) = tcp_pool.try_submit(move || {
             let _ = serve_tcp(stream, &resolver);
         }) {
-            log_err!("DNS TCP spawn: {error}");
+            let should_log =
+                last_overload_log.is_none_or(|last| last.elapsed() >= OVERLOAD_LOG_INTERVAL);
+            if should_log {
+                last_overload_log = Some(Instant::now());
+                if error.kind() == io::ErrorKind::WouldBlock {
+                    log_err!("DNS TCP overloaded (limit={limit}), dropping connection");
+                } else {
+                    log_err!("DNS TCP worker spawn: {error}");
+                }
+            }
         }
     }
     log_err!("DNS TCP listener exited");
@@ -202,8 +328,11 @@ fn serve_tcp(mut stream: TcpStream, resolver: &Resolver) -> io::Result<()> {
     Ok(())
 }
 
-fn truncate_udp_if_needed(query: &dns::Query, query_bytes: &[u8], response: Vec<u8>) -> Vec<u8> {
-    let opt_status = dns::inspect_opt(query_bytes);
+fn truncate_udp_if_needed(
+    query: &dns::Query,
+    opt_status: dns::OptStatus,
+    response: Vec<u8>,
+) -> Vec<u8> {
     let limit = dns::opt_udp_limit(opt_status);
     if response.len() > limit {
         // Clients can retry over TCP. Do not cut a resource record in the middle.
@@ -217,6 +346,11 @@ fn truncate_udp_if_needed(query: &dns::Query, query_bytes: &[u8], response: Vec<
         let authoritative = response.get(2).is_some_and(|b| b & 0x04 != 0);
         let mut truncated = dns::build_error_response(query, low_rcode, authoritative);
         truncated[2] |= 2;
+        if let Some(&resp_byte3) = response.get(3) {
+            // Preserve RA, AD, and CD bits from the upstream response.
+            truncated[3] =
+                (truncated[3] & !(0x80 | 0x20 | 0x10)) | (resp_byte3 & (0x80 | 0x20 | 0x10));
+        }
         let (query_has_edns, dnssec_ok) = match opt_status {
             dns::OptStatus::Version0 { dnssec_ok, .. } => (true, dnssec_ok),
             _ => (false, false),
@@ -251,12 +385,13 @@ fn reply(resolver: &Resolver, bytes: &[u8], transport: Transport) -> Option<Vec<
             dns::RCODE_FORMERR,
         ));
     };
-    if let Some(response) = validate_query_edns(&query, bytes) {
+    let opt_status = dns::inspect_opt(bytes);
+    if let Some(response) = validate_query_edns(&query, opt_status) {
         return Some(response);
     }
-    let response = resolver.resolve(&query, bytes, transport);
+    let response = resolver.resolve(&query, bytes, opt_status, transport);
     if matches!(transport, Transport::Udp) {
-        return Some(truncate_udp_if_needed(&query, bytes, response));
+        return Some(truncate_udp_if_needed(&query, opt_status, response));
     }
     Some(response)
 }
@@ -299,7 +434,7 @@ mod tests {
         large[2] = 0x84; // QR=1, AA=1
         large[3] = 0x80; // RA=1, NOERROR
 
-        let truncated = truncate_udp_if_needed(&query, &raw_query, large.clone());
+        let truncated = truncate_udp_if_needed(&query, dns::inspect_opt(&raw_query), large.clone());
         assert_eq!(truncated[2] & 0x02, 0x02); // TC=1
         assert_eq!(truncated[2] & 0x04, 0x04); // AA=1 preserved
         assert_eq!(u16::from_be_bytes([truncated[6], truncated[7]]), 0);
@@ -312,7 +447,8 @@ mod tests {
         edns_query.extend_from_slice(&1232u16.to_be_bytes());
         edns_query.extend_from_slice(&0u32.to_be_bytes());
         edns_query.extend_from_slice(&0u16.to_be_bytes());
-        let untouched = truncate_udp_if_needed(&query, &edns_query, large.clone());
+        let untouched =
+            truncate_udp_if_needed(&query, dns::inspect_opt(&edns_query), large.clone());
         assert_eq!(untouched.len(), 600);
 
         // Extended RCODE is preserved when truncating a response > limit.
@@ -326,7 +462,7 @@ mod tests {
         ext_large.extend_from_slice(&[1, 0, 0, 0]); // ext RCODE=1 (BADVERS=16)
         ext_large.extend_from_slice(&520u16.to_be_bytes());
         ext_large.extend(std::iter::repeat_n(0u8, 520));
-        let truncated_ext = truncate_udp_if_needed(&query, &raw_query, ext_large);
+        let truncated_ext = truncate_udp_if_needed(&query, dns::inspect_opt(&raw_query), ext_large);
         assert_eq!(truncated_ext[2] & 0x02, 0x02);
         assert_eq!(dns::response_rcode(&truncated_ext), Some(16));
     }
@@ -394,11 +530,52 @@ mod tests {
 
         let mut malformed_servfail = vec![0u8; 600];
         malformed_servfail[2] = 0x80; // QR=1
-        malformed_servfail[3] = 0x80 | dns::RCODE_SERVFAIL;
+        malformed_servfail[3] = 0x30 | dns::RCODE_SERVFAIL; // RA=0, AD=1, CD=1
         malformed_servfail[10..12].copy_from_slice(&1u16.to_be_bytes()); // ARCOUNT=1 with invalid RR
-        let truncated = truncate_udp_if_needed(&query, &edns_do_query, malformed_servfail);
+        let truncated =
+            truncate_udp_if_needed(&query, dns::inspect_opt(&edns_do_query), malformed_servfail);
         assert_eq!(truncated[2] & 0x02, 0x02);
+        assert_eq!(truncated[3] & 0xF0, 0x30); // RA=0, AD=1, CD=1 preserved
         assert_eq!(truncated[3] & 0x0F, dns::RCODE_SERVFAIL);
         assert!(dns::has_edns_do(&truncated));
+    }
+
+    #[test]
+    fn worker_pool_reuses_workers_and_bounds_concurrency() {
+        use std::sync::mpsc;
+
+        let pool = WorkerPool::new(1, "test-worker");
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+
+        pool.try_submit(move || {
+            started_tx.send(thread::current().id()).unwrap();
+            release_rx.recv().unwrap();
+            done_tx.send(()).unwrap();
+        })
+        .unwrap();
+        let first_id = started_rx.recv().unwrap();
+
+        // While the single worker is busy, a second submission must be rejected immediately.
+        let err = pool.try_submit(|| {}).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+
+        release_tx.send(()).unwrap();
+        done_rx.recv().unwrap();
+
+        // Wait until the worker returns to idle and verify the next job reuses the thread.
+        let wait_deadline = Instant::now() + Duration::from_secs(1);
+        while pool.0.state.lock().unwrap().idle_workers < 1 {
+            assert!(Instant::now() < wait_deadline, "worker did not become idle");
+            thread::sleep(Duration::from_millis(1));
+        }
+        let (reuse_tx, reuse_rx) = mpsc::channel();
+        pool.try_submit(move || {
+            reuse_tx.send(thread::current().id()).unwrap();
+        })
+        .unwrap();
+        assert_eq!(reuse_rx.recv().unwrap(), first_id);
+        assert_eq!(pool.0.state.lock().unwrap().total_workers, 1);
     }
 }
