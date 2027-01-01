@@ -59,8 +59,10 @@ cargo run -- --config ./config.example
 ```
 
 If `--config` is not passed, `/etc/nanodns/config` is used.
-If that file is missing, built-in defaults apply (listen `0.0.0.0:5353`,
+If that default file is missing, built-in defaults apply (listen `0.0.0.0:5353`,
 zone `lan`, router `router`/`192.168.4.1`, upstream `1.1.1.1:53`).
+An explicitly passed missing `--config` file, read error, or invalid config
+value exits with a non-zero status.
 
 > Development uses port **5353** because port 53 requires root.
 > Note that on systems running mDNS (`avahi-daemon`), port 5353 may already be
@@ -151,19 +153,22 @@ the blocklist, so you cannot accidentally block your own services.
 
 The block file is **hot-reloaded** when its mtime changes (checked at most once
 every 2 seconds), so an external updater can refresh the list without a restart.
-Large lists (e.g. StevenBlack/AdGuard, ~150k domains) are kept in a hash set for
-O(1) lookups.
+Large lists (~150k domains) are kept in a hash set for O(1) lookups. Note that
+only one bare domain or `*.domain` wildcard per line is parsed; lists in
+hosts-file (`0.0.0.0 domain`) or AdGuard (`||domain^`) syntax must be converted
+first.
 
 ## Resolution order
 
-1. captive mode (if enabled);
+1. captive mode (if enabled; non-A/non-IN queries use cache if enabled, then forward);
 2. static records from the config (can override `router_name.domain` IP/TTL);
 3. `router_name.domain`;
 4. leases from the lease file;
 5. blocklist (blocked → sinkhole IP / NXDOMAIN; non-A with sinkhole IP → NODATA);
-6. cache (if enabled);
-7. forward to upstream (`upstream_file` if present and non-empty, else `upstream`);
-8. otherwise SERVFAIL (upstream unreachable) / NXDOMAIN (local zone, no record).
+6. local zone with no matching record → authoritative `NXDOMAIN`;
+7. cache (if enabled);
+8. forward to upstream (`upstream_file` if present and non-empty, else `upstream`);
+9. otherwise `SERVFAIL` (upstream unreachable).
 
 ## Captive mode
 
@@ -206,14 +211,14 @@ nanodns/
    └─ cache.rs     # simple cache
 ```
 
-## License
-
-[AGPL-3.0](LICENSE).
-
-### UDP and TCP
+## UDP and TCP
 
 nanoDNS listens on the configured address and port using both transports.
 It also forwards TCP queries and retries truncated UDP upstream replies over
 TCP. Set `upstream_file=/run/nanodhcp/eth0.dns` to use DHCP-provided resolvers
 (IP addresses or `ip:port`, one per line; hot-reloaded by mtime). The configured
 `upstream` values are used when the file is missing or empty.
+
+## License
+
+[AGPL-3.0](LICENSE).

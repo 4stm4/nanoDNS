@@ -6,9 +6,10 @@
 //!   3. router_name.domain (fallback, если не переопределён статической записью)
 //!   4. leases из lease_file
 //!   5. blocklist (если задан block_file)
-//!   6. cache (если включён)
-//!   7. форвард на upstream (из upstream_file, если задан и непуст, иначе config.upstream)
-//!   8. SERVFAIL / NXDOMAIN
+//!   6. локальная зона без записи (authoritative NXDOMAIN)
+//!   7. cache (если включён)
+//!   8. форвард на upstream (из upstream_file, если задан и непуст, иначе config.upstream)
+//!   9. SERVFAIL (если upstream недоступен)
 //!
 //! Resolver сознательно отделён от парсинга пакетов (модуль `dns`).
 //!
@@ -18,7 +19,8 @@
 //! локальный резолвинг других запросов.
 
 use std::collections::HashMap;
-use std::io::ErrorKind;
+use std::fs::File;
+use std::io::{ErrorKind, Read};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
@@ -39,15 +41,63 @@ struct FileState<T> {
     data: T,
     last_reload: Instant,
     last_mtime: Option<SystemTime>,
+    in_progress: bool,
+}
+
+/// Сбрасывает `in_progress`, даже если парсинг или callback завершились паникой.
+struct ReloadGuard<'a, T>(&'a Mutex<FileState<T>>);
+
+impl<T> Drop for ReloadGuard<'_, T> {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.0.lock() {
+            state.in_progress = false;
+        }
+    }
+}
+
+/// Открыть файл один раз и прочитать содержимое вместе с `mtime` того же inode (без TOCTOU).
+fn read_file_with_mtime(path: &str) -> std::io::Result<(String, SystemTime)> {
+    let mut file = File::open(path)?;
+    let mtime = file.metadata()?.modified()?;
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    Ok((text, mtime))
+}
+
+/// Загрузить начальное состояние файла; `last_mtime` запоминаем только при успешном чтении.
+fn load_initial_state<T>(
+    path: Option<String>,
+    label: &str,
+    parse_fn: fn(&str) -> T,
+    empty_fn: fn() -> T,
+) -> Mutex<FileState<T>> {
+    let (data, last_mtime) = match &path {
+        Some(p) => match read_file_with_mtime(p) {
+            Ok((text, mtime)) => (parse_fn(&text), Some(mtime)),
+            Err(e) => {
+                eprintln!("{label}: failed to read {p}: {e} (skipping)");
+                (empty_fn(), None)
+            }
+        },
+        None => (empty_fn(), None),
+    };
+    Mutex::new(FileState {
+        path,
+        data,
+        last_reload: Instant::now(),
+        last_mtime,
+        in_progress: false,
+    })
 }
 
 /// Перезагрузить файл без удержания блокировки на время дискового I/O и парсинга.
+/// Флаг `in_progress` не допускает перекрывающихся загрузок и перезаписи свежих данных старыми.
 /// При временной ошибке чтения сохраняем прежнее рабочее состояние.
 fn maybe_reload<T>(
     mutex: &Mutex<FileState<T>>,
     label: &str,
     clear_on_not_found: Option<fn() -> T>,
-    load_fn: impl FnOnce(&str) -> std::io::Result<T>,
+    parse_fn: fn(&str) -> T,
     on_reloaded: impl FnOnce(&str, &T),
 ) {
     let (path, last_mtime) = {
@@ -55,14 +105,16 @@ fn maybe_reload<T>(
         let Some(path) = state.path.clone() else {
             return;
         };
-        if state.last_reload.elapsed() < RELOAD_INTERVAL {
+        if state.in_progress || state.last_reload.elapsed() < RELOAD_INTERVAL {
             return;
         }
         state.last_reload = Instant::now();
+        state.in_progress = true;
         (path, state.last_mtime)
     };
+    let _reload_guard = ReloadGuard(mutex);
 
-    let mtime = match std::fs::metadata(&path).and_then(|m| m.modified()) {
+    let stat_mtime = match std::fs::metadata(&path).and_then(|m| m.modified()) {
         Ok(mtime) => mtime,
         Err(e) => {
             if e.kind() == ErrorKind::NotFound
@@ -77,12 +129,16 @@ fn maybe_reload<T>(
             return;
         }
     };
-    if Some(mtime) == last_mtime {
+    if Some(stat_mtime) == last_mtime {
         return;
     }
 
-    match load_fn(&path) {
-        Ok(new_data) => {
+    match read_file_with_mtime(&path) {
+        Ok((text, mtime)) => {
+            if Some(mtime) == last_mtime {
+                return;
+            }
+            let new_data = parse_fn(&text);
             on_reloaded(&path, &new_data);
             let mut state = mutex.lock().unwrap();
             state.data = new_data;
@@ -118,18 +174,17 @@ fn parse_upstreams(text: &str) -> Vec<String> {
     servers
 }
 
-fn load_upstreams(path: &str) -> std::io::Result<Vec<String>> {
-    let text = std::fs::read_to_string(path)?;
-    Ok(parse_upstreams(&text))
-}
-
-/// Стоит ли кэшировать ответ upstream (не усечённый и только NOERROR/NXDOMAIN).
+/// Стоит ли кэшировать ответ upstream (QR=1, не усечённый и только NOERROR/NXDOMAIN с учётом EDNS0).
 fn should_cache_response(resp: &[u8]) -> bool {
-    if resp.len() < 12 || resp[2] & 2 != 0 {
+    if resp.len() < 12 || resp[2] & 0x80 == 0 || resp[2] & 2 != 0 {
         return false;
     }
-    let rcode = resp[3] & 0x0F;
-    rcode == dns::RCODE_NOERROR || rcode == dns::RCODE_NXDOMAIN
+    matches!(
+        dns::response_rcode(resp),
+        Some(rcode)
+            if rcode == u16::from(dns::RCODE_NOERROR)
+                || rcode == u16::from(dns::RCODE_NXDOMAIN)
+    )
 }
 
 /// Состояние резолвера: конфиг, leases, blocklist, upstream_file и кэш.
@@ -140,58 +195,36 @@ pub struct Resolver {
     upstreams: Mutex<FileState<Vec<String>>>,
     cache: Mutex<Cache>,
     router_fqdn: String,
+    domain_suffix: String,
 }
 
 impl Resolver {
     /// Собрать резолвер. Leases/blocklist/upstream_file читаются здесь же (отсутствие не фатально).
     pub fn new(config: Config) -> Self {
-        let path = config.lease_file.clone();
-        let table = match &path {
-            Some(p) => leases::load(p),
-            None => HashMap::new(),
-        };
-        let last_mtime = path
-            .as_ref()
-            .and_then(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
-        let leases = Mutex::new(FileState {
-            path,
-            data: table,
-            last_reload: Instant::now(),
-            last_mtime,
-        });
-
-        let block_path = config.block_file.clone();
-        let list = match &block_path {
-            Some(p) => blocklist::load(p),
-            None => Blocklist::default(),
-        };
-        if !list.is_empty() {
-            println!("blocklist: loaded {} rules", list.len());
+        let leases = load_initial_state(
+            config.lease_file.clone(),
+            "leases",
+            leases::parse,
+            HashMap::new,
+        );
+        let blocklist = load_initial_state(
+            config.block_file.clone(),
+            "blocklist",
+            blocklist::parse,
+            Blocklist::default,
+        );
+        {
+            let list = &blocklist.lock().unwrap().data;
+            if !list.is_empty() {
+                println!("blocklist: loaded {} rules", list.len());
+            }
         }
-        let block_mtime = block_path
-            .as_ref()
-            .and_then(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
-        let blocklist = Mutex::new(FileState {
-            path: block_path,
-            data: list,
-            last_reload: Instant::now(),
-            last_mtime: block_mtime,
-        });
-
-        let upstream_path = config.upstream_file.clone();
-        let upstream_list = match &upstream_path {
-            Some(p) => load_upstreams(p).unwrap_or_default(),
-            None => Vec::new(),
-        };
-        let upstream_mtime = upstream_path
-            .as_ref()
-            .and_then(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
-        let upstreams = Mutex::new(FileState {
-            path: upstream_path,
-            data: upstream_list,
-            last_reload: Instant::now(),
-            last_mtime: upstream_mtime,
-        });
+        let upstreams = load_initial_state(
+            config.upstream_file.clone(),
+            "upstream",
+            parse_upstreams,
+            Vec::new,
+        );
 
         let cache = Mutex::new(Cache::new(
             config.cache,
@@ -199,6 +232,7 @@ impl Resolver {
             config.cache_ttl,
         ));
         let router_fqdn = config.router_fqdn();
+        let domain_suffix = format!(".{}", config.domain);
         Resolver {
             config,
             leases,
@@ -206,6 +240,7 @@ impl Resolver {
             upstreams,
             cache,
             router_fqdn,
+            domain_suffix,
         }
     }
 
@@ -215,7 +250,7 @@ impl Resolver {
             &self.blocklist,
             "blocklist",
             None,
-            blocklist::load_result,
+            blocklist::parse,
             |path, list| {
                 println!("blocklist: reloaded {} ({} rules)", path, list.len());
             },
@@ -229,7 +264,7 @@ impl Resolver {
             &self.upstreams,
             "upstream",
             Some(Vec::new),
-            load_upstreams,
+            parse_upstreams,
             |path, servers| {
                 println!("upstream: reloaded {} ({} servers)", path, servers.len());
             },
@@ -244,8 +279,7 @@ impl Resolver {
 
     /// Является ли имя частью локальной зоны (domain или *.domain).
     fn is_local_zone(&self, name: &str) -> bool {
-        let domain = &self.config.domain;
-        name == domain || name.ends_with(&format!(".{}", domain))
+        name == self.config.domain || name.ends_with(&self.domain_suffix)
     }
 
     /// Найти локальную A-запись (static / router / leases) без учёта кэша.
@@ -261,17 +295,10 @@ impl Resolver {
             return Some((self.config.router_ip, 60));
         }
         // 4. leases: hostname = имя без суффикса ".domain"
-        let suffix = format!(".{}", self.config.domain);
-        if let Some(host) = name.strip_suffix(&suffix) {
-            maybe_reload(
-                &self.leases,
-                "leases",
-                None,
-                leases::load_result,
-                |path, _| {
-                    println!("leases: reloaded {}", path);
-                },
-            );
+        if let Some(host) = name.strip_suffix(&self.domain_suffix) {
+            maybe_reload(&self.leases, "leases", None, leases::parse, |path, _| {
+                println!("leases: reloaded {}", path);
+            });
             let store = self.leases.lock().unwrap();
             if let Some(lease) = store.data.get(host) {
                 let now = leases::unix_now();
@@ -288,25 +315,25 @@ impl Resolver {
     ///
     /// `raw` — оригинальный пакет (нужен для форвардинга без потерь).
     pub fn resolve(&self, query: &Query, raw: &[u8], transport: Transport) -> Vec<u8> {
-        let name = query.question.name.clone();
+        let name = query.question.name.as_str();
         let qtype = query.question.qtype;
         let qclass = query.question.qclass;
         let is_in = qclass == dns::CLASS_IN;
         let is_a_in = qtype == dns::TYPE_A && is_in;
 
         // 1. captive mode: любой A/IN-запрос получает captive_ip.
-        // Не-A/не-IN в captive форвардим наружу (зафиксировано в README).
+        // Не-A/не-IN в captive форвардим наружу (с использованием кэша, если он включён).
         if self.config.captive {
             if is_a_in {
                 println!("resolve: captive {} -> {}", name, self.config.captive_ip);
                 return dns::build_a_response(query, self.config.captive_ip, 60, true);
             }
-            return self.forward_or_servfail(query, raw, transport);
+            return self.cached_or_forward(query, raw, transport);
         }
 
         // 2-4. локальные записи (authoritative). Локальные имена приоритетнее
         // блок-листа, чтобы случайно не заблокировать собственные сервисы.
-        if is_in && let Some((ip, ttl)) = self.local_a(&name) {
+        if is_in && let Some((ip, ttl)) = self.local_a(name) {
             if is_a_in {
                 println!("resolve: local {} -> {}", name, ip);
                 return dns::build_a_response(query, ip, ttl, true);
@@ -317,7 +344,7 @@ impl Resolver {
         }
 
         // Блок-лист: заблокированный домен не форвардим и не кэшируем.
-        if self.is_blocked(&name) {
+        if self.is_blocked(name) {
             println!("resolve: blocked {}", name);
             return match self.config.block_response {
                 BlockResponse::NxDomain => {
@@ -330,8 +357,22 @@ impl Resolver {
             };
         }
 
-        // 5. cache.
-        if let Some(mut cached) = self.cache.lock().unwrap().get(&name, qtype, qclass) {
+        // Локальная зона без записи — NXDOMAIN (authoritative), наружу и в кэш не ходим.
+        if is_in && self.is_local_zone(name) {
+            println!("resolve: NXDOMAIN {} (local zone, no record)", name);
+            return dns::build_error_response(query, dns::RCODE_NXDOMAIN, true);
+        }
+
+        // 5-7. cache, иначе форвард на upstream или SERVFAIL.
+        self.cached_or_forward(query, raw, transport)
+    }
+
+    /// Проверить кэш; при промахе переслать запрос наружу.
+    fn cached_or_forward(&self, query: &Query, raw: &[u8], transport: Transport) -> Vec<u8> {
+        let name = query.question.name.as_str();
+        let qtype = query.question.qtype;
+        let qclass = query.question.qclass;
+        if let Some(mut cached) = self.cache.lock().unwrap().get(name, qtype, qclass) {
             // Подменяем DNS-id под текущий запрос.
             let id = query.header.id.to_be_bytes();
             if cached.len() >= 2 {
@@ -341,14 +382,6 @@ impl Resolver {
             println!("resolve: cache hit {}", name);
             return cached;
         }
-
-        // Локальная зона без записи — NXDOMAIN (authoritative), наружу не ходим.
-        if is_in && self.is_local_zone(&name) {
-            println!("resolve: NXDOMAIN {} (local zone, no record)", name);
-            return dns::build_error_response(query, dns::RCODE_NXDOMAIN, true);
-        }
-
-        // 6-7. форвард на upstream, иначе SERVFAIL.
         self.forward_or_servfail(query, raw, transport)
     }
 
@@ -525,6 +558,28 @@ mod tests {
     }
 
     #[test]
+    fn captive_non_a_uses_cache_when_enabled() {
+        let mut cfg = base_config();
+        cfg.captive = true;
+        cfg.cache = true;
+        cfg.upstream = vec![];
+        let r = Resolver::new(cfg);
+        let type_aaaa = 28;
+        let mut cached = vec![0u8; 12];
+        cached[0..2].copy_from_slice(&0x0001u16.to_be_bytes());
+        cached[2..4].copy_from_slice(&0x8180u16.to_be_bytes());
+        r.cache
+            .lock()
+            .unwrap()
+            .put("example.com", type_aaaa, CLASS_IN, cached);
+        let mut q = query("example.com", type_aaaa);
+        q.header.id = 0x1234;
+        let resp = r.resolve(&q, &[], Transport::Udp);
+        assert_eq!(u16::from_be_bytes([resp[0], resp[1]]), 0x1234);
+        assert_eq!(rcode(&resp), dns::RCODE_NOERROR);
+    }
+
+    #[test]
     fn local_zone_non_a_does_not_leak_upstream() {
         let r = Resolver::new(base_config());
         let type_aaaa = 28;
@@ -574,10 +629,29 @@ mod tests {
         };
         assert!(should_cache_response(&make(0x8180))); // NOERROR
         assert!(should_cache_response(&make(0x8183))); // NXDOMAIN
+        assert!(!should_cache_response(&make(0x0180))); // QR=0
         assert!(!should_cache_response(&make(0x8380))); // TC=1
         assert!(!should_cache_response(&make(0x8182))); // SERVFAIL
         assert!(!should_cache_response(&make(0x8185))); // REFUSED
         assert!(!should_cache_response(&[0, 1, 0x81, 0x80])); // too short
+
+        // EDNS0 extended RCODE BADVERS (16) has low bits == 0 and must not be cached.
+        let mut badvers = make(0x8180);
+        badvers[10..12].copy_from_slice(&1u16.to_be_bytes()); // ARCOUNT=1
+        badvers.push(0); // root owner
+        badvers.extend_from_slice(&41u16.to_be_bytes()); // OPT
+        badvers.extend_from_slice(&1232u16.to_be_bytes());
+        badvers.extend_from_slice(&[1, 0, 0, 0]); // ext_rcode=1 -> RCODE=16
+        badvers.extend_from_slice(&0u16.to_be_bytes()); // RDLENGTH=0
+        assert!(!should_cache_response(&badvers));
+    }
+
+    struct TempFileGuard(std::path::PathBuf);
+
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
     }
 
     #[test]
@@ -587,6 +661,7 @@ mod tests {
             std::process::id(),
             leases::unix_now()
         ));
+        let _guard = TempFileGuard(path.clone());
         std::fs::write(&path, "ads.example.com\n").unwrap();
         let cfg = Config {
             block_file: Some(path.to_string_lossy().into_owned()),
@@ -608,6 +683,7 @@ mod tests {
             std::process::id(),
             leases::unix_now()
         ));
+        let _guard = TempFileGuard(path.clone());
         std::fs::write(&path, "9.9.9.9\n").unwrap();
         let cfg = Config {
             upstream: vec!["1.1.1.1:53".to_string()],
@@ -620,6 +696,39 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         r.upstreams.lock().unwrap().last_reload = Instant::now() - RELOAD_INTERVAL * 2;
         assert_eq!(r.current_upstreams(), vec!["1.1.1.1:53"]);
+    }
+
+    #[test]
+    fn reload_skips_when_in_progress_and_retries_after_initial_miss() {
+        let path = std::env::temp_dir().join(format!(
+            "nanodns-reload-guard-test-{}-{}.txt",
+            std::process::id(),
+            leases::unix_now()
+        ));
+        let _guard = TempFileGuard(path.clone());
+        let cfg = Config {
+            block_file: Some(path.to_string_lossy().into_owned()),
+            ..base_config()
+        };
+        let r = Resolver::new(cfg);
+        assert!(r.blocklist.lock().unwrap().last_mtime.is_none());
+
+        std::fs::write(&path, "ads.example.com\n").unwrap();
+        {
+            let mut state = r.blocklist.lock().unwrap();
+            state.last_reload = Instant::now() - RELOAD_INTERVAL * 2;
+            state.in_progress = true;
+        }
+        assert!(!r.is_blocked("ads.example.com"));
+
+        {
+            let mut state = r.blocklist.lock().unwrap();
+            state.in_progress = false;
+            state.last_reload = Instant::now() - RELOAD_INTERVAL * 2;
+        }
+        assert!(r.is_blocked("ads.example.com"));
+        assert!(!r.blocklist.lock().unwrap().in_progress);
+        assert!(r.blocklist.lock().unwrap().last_mtime.is_some());
     }
 
     #[test]

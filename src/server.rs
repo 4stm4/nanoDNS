@@ -46,11 +46,11 @@ pub fn run(config: Config) -> Result<(), Box<dyn std::error::Error>> {
                 continue;
             }
         };
-        let request = buffer[..length].to_vec();
         if inflight.load(Ordering::Relaxed) >= max_inflight {
-            reply_overloaded(&udp, &request, peer);
+            reply_overloaded(&udp, &buffer[..length], peer);
             continue;
         }
+        let request = buffer[..length].to_vec();
         inflight.fetch_add(1, Ordering::Relaxed);
         let guard = InflightGuard(Arc::clone(&inflight));
         let (worker_resolver, worker_udp) = (Arc::clone(&resolver), Arc::clone(&udp));
@@ -65,14 +65,21 @@ pub fn run(config: Config) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn reply_overloaded(socket: &UdpSocket, request: &[u8], peer: std::net::SocketAddr) {
-    if let Ok(query) = dns::parse_query(request)
-        && query.header.is_query()
-        && query.header.opcode() == 0
-    {
-        let response = dns::build_error_response(&query, dns::RCODE_SERVFAIL, false);
-        if let Err(error) = socket.send_to(&response, peer) {
-            eprintln!("DNS UDP send {peer}: {error}");
-        }
+    let Ok(header) = dns::parse_header(request) else {
+        return;
+    };
+    if !header.is_query() || header.opcode() != 0 {
+        return;
+    }
+    let response = if header.qdcount != 1 {
+        dns::build_header_error_response(&header, dns::RCODE_FORMERR)
+    } else if let Ok(query) = dns::parse_query(request) {
+        dns::build_error_response(&query, dns::RCODE_SERVFAIL, false)
+    } else {
+        return;
+    };
+    if let Err(error) = socket.send_to(&response, peer) {
+        eprintln!("DNS UDP send {peer}: {error}");
     }
 }
 
@@ -108,6 +115,7 @@ fn accept_tcp(listener: TcpListener, resolver: Arc<Resolver>, limit: usize) {
             eprintln!("DNS TCP spawn: {error}");
         }
     }
+    eprintln!("DNS TCP listener exited");
 }
 
 fn serve_tcp(mut stream: TcpStream, resolver: &Resolver) -> io::Result<()> {
@@ -143,13 +151,17 @@ fn truncate_udp_if_needed(query: &dns::Query, query_bytes: &[u8], response: Vec<
 }
 
 fn reply(resolver: &Resolver, bytes: &[u8], transport: Transport) -> Option<Vec<u8>> {
-    let query = dns::parse_query(bytes).ok()?;
-    if !query.header.is_query() || query.header.opcode() != 0 {
+    let header = dns::parse_header(bytes).ok()?;
+    if !header.is_query() || header.opcode() != 0 {
         return None;
     }
-    if query.header.qdcount != 1 {
-        return Some(dns::build_error_response(&query, dns::RCODE_FORMERR, false));
+    if header.qdcount != 1 {
+        return Some(dns::build_header_error_response(
+            &header,
+            dns::RCODE_FORMERR,
+        ));
     }
+    let query = dns::parse_query(bytes).ok()?;
     let response = resolver.resolve(&query, bytes, transport);
     if matches!(transport, Transport::Udp) {
         return Some(truncate_udp_if_needed(&query, bytes, response));
@@ -218,7 +230,14 @@ mod tests {
             0, 5, 1, 0, 0, 2, 0, 0, 0, 0, 0, 0, 6, b'r', b'o', b'u', b't', b'e', b'r', 3, b'l',
             b'a', b'n', 0, 0, 1, 0, 1,
         ];
-        let resp = reply(&Resolver::new(Config::default()), &query, Transport::Udp).unwrap();
+        let resolver = Resolver::new(Config::default());
+        let resp = reply(&resolver, &query, Transport::Udp).unwrap();
         assert_eq!(resp[3] & 0x0F, dns::RCODE_FORMERR);
+        assert_eq!(u16::from_be_bytes([resp[4], resp[5]]), 0);
+
+        let zero_q = [0, 6, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let resp_zero = reply(&resolver, &zero_q, Transport::Udp).unwrap();
+        assert_eq!(resp_zero[3] & 0x0F, dns::RCODE_FORMERR);
+        assert_eq!(u16::from_be_bytes([resp_zero[4], resp_zero[5]]), 0);
     }
 }

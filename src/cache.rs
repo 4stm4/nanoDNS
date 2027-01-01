@@ -40,7 +40,7 @@ impl Cache {
     ///
     /// Возвращает ответ без подмены DNS-id (это делает вызывающий).
     pub fn get(&self, name: &str, qtype: u16, qclass: u16) -> Option<Vec<u8>> {
-        if !self.enabled {
+        if !self.enabled || self.ttl.is_zero() {
             return None;
         }
         let entry = self.entries.get(&Self::key(name, qtype, qclass))?;
@@ -56,9 +56,12 @@ impl Cache {
     /// Протухшие записи чистятся при достижении лимита; при переполнении
     /// вытесняются произвольные записи (без LRU — достаточно для роутера).
     pub fn put(&mut self, name: &str, qtype: u16, qclass: u16, response: Vec<u8>) {
-        if !self.enabled {
+        if !self.enabled || self.ttl.is_zero() {
             return;
         }
+        let Some(expires_at) = Instant::now().checked_add(self.ttl) else {
+            return;
+        };
         let key = Self::key(name, qtype, qclass);
         if !self.entries.contains_key(&key) && self.entries.len() >= self.max_entries {
             self.cleanup_expired();
@@ -74,7 +77,7 @@ impl Cache {
             key,
             CacheEntry {
                 response,
-                expires_at: Instant::now() + self.ttl,
+                expires_at,
             },
         );
     }
@@ -137,5 +140,17 @@ mod tests {
         c.put("a.lan", 1, 1, vec![10]);
         assert_eq!(c.get("a.lan", 1, 1), Some(vec![10]));
         assert_eq!(c.get("b.lan", 1, 1), Some(vec![2]));
+    }
+
+    #[test]
+    fn zero_and_overflow_ttl_do_not_panic() {
+        let mut zero = Cache::new(true, 4, 0);
+        zero.put("a.lan", 1, 1, vec![1]);
+        assert!(zero.get("a.lan", 1, 1).is_none());
+        assert!(zero.entries.is_empty());
+
+        let mut huge = Cache::new(true, 4, u64::MAX);
+        huge.put("a.lan", 1, 1, vec![1]);
+        assert!(huge.get("a.lan", 1, 1).is_none());
     }
 }

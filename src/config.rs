@@ -166,10 +166,18 @@ impl Config {
             cfg.listen = v.clone();
         }
         if let Some(v) = simple.get("domain") {
-            cfg.domain = normalize_name(v);
+            let domain = normalize_name(v);
+            if domain.is_empty() {
+                return Err("domain must not be empty".into());
+            }
+            cfg.domain = domain;
         }
         if let Some(v) = simple.get("router_name") {
-            cfg.router_name = normalize_name(v);
+            let router_name = normalize_name(v);
+            if router_name.is_empty() {
+                return Err("router_name must not be empty".into());
+            }
+            cfg.router_name = router_name;
         }
         if let Some(v) = simple.get("router_ip") {
             cfg.router_ip = v.parse()?;
@@ -180,13 +188,25 @@ impl Config {
             cfg.cache = parse_bool(v).map_err(|e| format!("invalid cache value '{v}': {e}"))?;
         }
         if let Some(v) = simple.get("cache_max_entries") {
-            cfg.cache_max_entries = v.parse()?;
+            let max_entries: usize = v.parse()?;
+            if max_entries == 0 {
+                return Err("cache_max_entries must be greater than 0".into());
+            }
+            cfg.cache_max_entries = max_entries;
         }
         if let Some(v) = simple.get("cache_ttl") {
-            cfg.cache_ttl = v.parse()?;
+            let cache_ttl: u64 = v.parse()?;
+            if cache_ttl > MAX_CACHE_TTL_SECS {
+                return Err(format!("cache_ttl must be <= {MAX_CACHE_TTL_SECS}").into());
+            }
+            cfg.cache_ttl = cache_ttl;
         }
         if let Some(v) = simple.get("max_inflight") {
-            cfg.max_inflight = v.parse()?;
+            let max_inflight: usize = v.parse()?;
+            if max_inflight == 0 {
+                return Err("max_inflight must be greater than 0".into());
+            }
+            cfg.max_inflight = max_inflight;
         }
         cfg.block_file = non_empty(simple.get("block_file"));
         if let Some(v) = simple.get("block_response") {
@@ -215,10 +235,16 @@ fn non_empty(value: Option<&String>) -> Option<String> {
     value.filter(|v| !v.is_empty()).cloned()
 }
 
+/// Максимальный допустимый TTL кэша (1 год), чтобы избежать переполнения `Instant`.
+const MAX_CACHE_TTL_SECS: u64 = 86_400 * 365;
+
 /// Проверить и нормализовать upstream (`ip:port`, голый `ip` -> порт 53, либо `host:port`).
 /// Возвращает `(normalized, uses_hostname)`.
 fn normalize_upstream(value: &str) -> Result<(String, bool), &'static str> {
     if let Ok(addr) = value.parse::<SocketAddr>() {
+        if addr.port() == 0 {
+            return Err("port must be greater than 0");
+        }
         return Ok((addr.to_string(), false));
     }
     if let Ok(ip) = value.parse::<IpAddr>() {
@@ -226,8 +252,11 @@ fn normalize_upstream(value: &str) -> Result<(String, bool), &'static str> {
     }
     if let Some((host, port)) = value.rsplit_once(':')
         && !host.is_empty()
-        && port.parse::<u16>().is_ok()
+        && let Ok(port_num) = port.parse::<u16>()
     {
+        if port_num == 0 {
+            return Err("port must be greater than 0");
+        }
         return Ok((value.to_string(), true));
     }
     Err("expected ip, ip:port, or host:port")
@@ -394,5 +423,18 @@ record=router.lan,A,192.168.4.1,60
         let cfg = Config::parse(text).unwrap();
         assert_eq!(cfg.records.len(), 1);
         assert_eq!(cfg.records[0].ip, Ipv4Addr::new(10, 0, 0, 1));
+    }
+
+    #[test]
+    fn invalid_domain_router_limits_and_port_zero_fail_parse() {
+        assert!(Config::parse("domain=\n").is_err());
+        assert!(Config::parse("domain=.\n").is_err());
+        assert!(Config::parse("router_name=\n").is_err());
+        assert!(Config::parse("cache_max_entries=0\n").is_err());
+        assert!(Config::parse("max_inflight=0\n").is_err());
+        assert!(Config::parse("upstream=1.1.1.1:0\n").is_err());
+        assert!(Config::parse("upstream=dns.example:0\n").is_err());
+        assert!(Config::parse(&format!("cache_ttl={}\n", MAX_CACHE_TTL_SECS + 1)).is_err());
+        assert_eq!(Config::parse("cache_ttl=86400\n").unwrap().cache_ttl, 86400);
     }
 }

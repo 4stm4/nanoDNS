@@ -255,6 +255,20 @@ pub fn build_error_response(query: &Query, rcode: u8, authoritative: bool) -> Ve
     out
 }
 
+/// Собрать ответ-ошибку только с заголовком (`QDCOUNT=0`), если вопрос нельзя или не нужно повторять.
+pub fn build_header_error_response(header: &Header, rcode: u8) -> Vec<u8> {
+    let mut out = Vec::with_capacity(12);
+    out.extend_from_slice(&header.id.to_be_bytes());
+    let rd = header.flags & 0x0100;
+    let flags: u16 = 0x8000 | rd | 0x0080 | u16::from(rcode & 0x0F);
+    out.extend_from_slice(&flags.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes()); // QDCOUNT
+    out.extend_from_slice(&0u16.to_be_bytes()); // ANCOUNT
+    out.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT
+    out.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT
+    out
+}
+
 /// QTYPE OPT (EDNS0, RFC 6891).
 const TYPE_OPT: u16 = 41;
 /// Стандартный лимит UDP-сообщения DNS без EDNS0 (RFC 1035).
@@ -280,75 +294,74 @@ fn skip_name(buf: &[u8], mut pos: usize) -> Option<usize> {
             return None;
         }
         jumped += len + 1;
-        if jumped > 255 {
+        // RFC 1035: включая завершающий нулевой байт корня, максимум 255 октетов.
+        if jumped > 254 {
             return None;
         }
         pos = pos.checked_add(1 + len)?;
     }
 }
 
-/// Определить максимальный размер UDP-ответа для запроса (512 без EDNS0,
-/// иначе payload size из OPT-записи, ограниченный `[512, 4096]`).
-pub fn udp_response_limit(buf: &[u8]) -> usize {
-    let Ok(header) = parse_header(buf) else {
-        return MAX_UDP_STANDARD;
-    };
+/// Разобрать OPT-запись EDNS0 в секции Additional.
+/// Возвращает `(udp_payload_size, extended_rcode_high_byte)`.
+fn find_opt_record(buf: &[u8]) -> Option<(u16, u8)> {
+    let header = parse_header(buf).ok()?;
     if header.arcount == 0 {
-        return MAX_UDP_STANDARD;
+        return None;
     }
     let mut pos = 12usize;
     for _ in 0..header.qdcount {
-        let Some(next) = skip_name(buf, pos) else {
-            return MAX_UDP_STANDARD;
-        };
-        let Some(end) = next.checked_add(4) else {
-            return MAX_UDP_STANDARD;
-        };
+        let next = skip_name(buf, pos)?;
+        let end = next.checked_add(4)?;
         if end > buf.len() {
-            return MAX_UDP_STANDARD;
+            return None;
         }
         pos = end;
     }
     let skip_rrs = header.ancount.saturating_add(header.nscount);
     for _ in 0..skip_rrs {
-        let Some(next) = skip_name(buf, pos) else {
-            return MAX_UDP_STANDARD;
-        };
-        let rdlen_bytes = buf.get(next + 8..next + 10);
-        let Some(rdlen_bytes) = rdlen_bytes else {
-            return MAX_UDP_STANDARD;
-        };
+        let next = skip_name(buf, pos)?;
+        let rdlen_bytes = buf.get(next + 8..next + 10)?;
         let rdlen = u16::from_be_bytes([rdlen_bytes[0], rdlen_bytes[1]]) as usize;
-        let Some(end) = next.checked_add(10).and_then(|p| p.checked_add(rdlen)) else {
-            return MAX_UDP_STANDARD;
-        };
+        let end = next.checked_add(10).and_then(|p| p.checked_add(rdlen))?;
         if end > buf.len() {
-            return MAX_UDP_STANDARD;
+            return None;
         }
         pos = end;
     }
     for _ in 0..header.arcount {
-        let Some(next) = skip_name(buf, pos) else {
-            return MAX_UDP_STANDARD;
-        };
-        let Some(fixed) = buf.get(next..next + 10) else {
-            return MAX_UDP_STANDARD;
-        };
+        let next = skip_name(buf, pos)?;
+        let fixed = buf.get(next..next + 10)?;
         let rtype = u16::from_be_bytes([fixed[0], fixed[1]]);
         let rclass = u16::from_be_bytes([fixed[2], fixed[3]]);
+        let ext_rcode = fixed[4];
         let rdlen = u16::from_be_bytes([fixed[8], fixed[9]]) as usize;
-        let Some(end) = next.checked_add(10).and_then(|p| p.checked_add(rdlen)) else {
-            return MAX_UDP_STANDARD;
-        };
+        let end = next.checked_add(10).and_then(|p| p.checked_add(rdlen))?;
         if end > buf.len() {
-            return MAX_UDP_STANDARD;
+            return None;
         }
         if rtype == TYPE_OPT {
-            return (rclass as usize).clamp(MAX_UDP_STANDARD, MAX_UDP_EDNS);
+            return Some((rclass, ext_rcode));
         }
         pos = end;
     }
-    MAX_UDP_STANDARD
+    None
+}
+
+/// Определить максимальный размер UDP-ответа для запроса (512 без EDNS0,
+/// иначе payload size из OPT-записи, ограниченный `[512, 4096]`).
+pub fn udp_response_limit(buf: &[u8]) -> usize {
+    find_opt_record(buf)
+        .map(|(payload, _)| (payload as usize).clamp(MAX_UDP_STANDARD, MAX_UDP_EDNS))
+        .unwrap_or(MAX_UDP_STANDARD)
+}
+
+/// Получить полный RCODE ответа с учётом старших 8 бит из EDNS0 OPT-записи.
+pub fn response_rcode(buf: &[u8]) -> Option<u16> {
+    let header = parse_header(buf).ok()?;
+    let low = header.flags & 0x000F;
+    let high = find_opt_record(buf).map_or(0, |(_, ext)| u16::from(ext));
+    Some((high << 4) | low)
 }
 
 /// Прочитать ровно одно DNS-сообщение с префиксом длины (RFC 1035).
@@ -529,6 +542,45 @@ mod tests {
         let mut broken = make_query("example.com", TYPE_A);
         broken[10..12].copy_from_slice(&1u16.to_be_bytes());
         assert_eq!(udp_response_limit(&broken), 512);
+    }
+
+    #[test]
+    fn response_rcode_reads_edns0_extended_rcode() {
+        let with_opt_ext = |low_rcode: u8, ext_rcode: u8| {
+            let mut r = make_query("example.com", TYPE_A);
+            r[2] = 0x81; // QR=1, RD=1
+            r[3] = 0x80 | (low_rcode & 0x0F);
+            r[10..12].copy_from_slice(&1u16.to_be_bytes()); // ARCOUNT=1
+            r.push(0); // root name
+            r.extend_from_slice(&TYPE_OPT.to_be_bytes());
+            r.extend_from_slice(&1232u16.to_be_bytes());
+            r.extend_from_slice(&[ext_rcode, 0, 0, 0]); // extended RCODE + version + flags
+            r.extend_from_slice(&0u16.to_be_bytes()); // RDLENGTH=0
+            r
+        };
+        assert_eq!(response_rcode(&with_opt_ext(RCODE_NOERROR, 0)), Some(0));
+        assert_eq!(response_rcode(&with_opt_ext(RCODE_NXDOMAIN, 0)), Some(3));
+        assert_eq!(response_rcode(&with_opt_ext(0, 1)), Some(16)); // BADVERS
+        assert_eq!(response_rcode(&with_opt_ext(2, 1)), Some(18)); // BADTIME
+        assert_eq!(response_rcode(&[0, 1, 2]), None);
+    }
+
+    #[test]
+    fn build_header_error_has_zero_questions() {
+        let header = Header {
+            id: 0x4242,
+            flags: 0x0100,
+            qdcount: 0,
+            ancount: 0,
+            nscount: 0,
+            arcount: 0,
+        };
+        let resp = build_header_error_response(&header, RCODE_FORMERR);
+        assert_eq!(resp.len(), 12);
+        assert_eq!(u16::from_be_bytes([resp[0], resp[1]]), 0x4242);
+        assert_eq!(resp[2] & 0x81, 0x81); // QR=1, RD=1
+        assert_eq!(resp[3] & 0x0F, RCODE_FORMERR);
+        assert_eq!(u16::from_be_bytes([resp[4], resp[5]]), 0); // QDCOUNT=0
     }
 
     #[test]

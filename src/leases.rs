@@ -30,22 +30,6 @@ pub fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
-/// Прочитать leases из файла в map `hostname -> Lease` (hostname в нижнем регистре).
-///
-/// Если файла нет — возвращаем пустой map, сервер не должен падать.
-pub fn load(path: &str) -> HashMap<String, Lease> {
-    load_result(path).unwrap_or_else(|e| {
-        eprintln!("leases: failed to read {}: {} (skipping)", path, e);
-        HashMap::new()
-    })
-}
-
-/// Прочитать и разобрать lease-файл, возвращая ошибку I/O (для безопасного hot-reload).
-pub fn load_result(path: &str) -> std::io::Result<HashMap<String, Lease>> {
-    let text = std::fs::read_to_string(path)?;
-    Ok(parse(&text))
-}
-
 /// Разобрать содержимое lease-файла. Битые и истёкшие строки пропускаются.
 pub fn parse(text: &str) -> HashMap<String, Lease> {
     let now = unix_now();
@@ -140,12 +124,6 @@ aa:bb:cc:dd:ee:ff not-an-ip phone 0
         );
         let map = parse(&text);
         assert_eq!(map.len(), 2);
-    }
-
-    #[test]
-    fn missing_file_returns_empty() {
-        let map = load("/nonexistent/path/leases.txt");
-        assert!(map.is_empty());
     }
 
     #[test]

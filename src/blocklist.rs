@@ -52,20 +52,6 @@ impl Blocklist {
     }
 }
 
-/// Прочитать список из файла. Если файла нет — пустой список (сервер не падает).
-pub fn load(path: &str) -> Blocklist {
-    load_result(path).unwrap_or_else(|e| {
-        eprintln!("blocklist: failed to read {}: {} (skipping)", path, e);
-        Blocklist::default()
-    })
-}
-
-/// Прочитать и разобрать список из файла, возвращая ошибку I/O (для безопасного hot-reload).
-pub fn load_result(path: &str) -> std::io::Result<Blocklist> {
-    let text = std::fs::read_to_string(path)?;
-    Ok(parse(&text))
-}
-
 /// Разобрать содержимое списка блокировки.
 pub fn parse(text: &str) -> Blocklist {
     let mut list = Blocklist::default();
@@ -133,10 +119,5 @@ mod tests {
     fn case_and_trailing_dot_normalized() {
         let list = parse("Ads.Example.COM.\n");
         assert!(list.is_blocked("ads.example.com"));
-    }
-
-    #[test]
-    fn missing_file_returns_empty() {
-        assert!(load("/nonexistent/blocklist").is_empty());
     }
 }
