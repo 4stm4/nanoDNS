@@ -14,7 +14,7 @@ pub enum Transport {
     Tcp,
 }
 
-/// Проверить заголовок, ID, opcode и (для одиночного вопроса) секцию Question ответа.
+/// Validate reply header, ID, opcode, and (for single-question queries) the Question section.
 fn validate_reply(packet: &[u8], response: &[u8]) -> io::Result<()> {
     let req_header = dns::parse_header(packet).map_err(io::Error::other)?;
     let resp_header = dns::parse_header(response).map_err(io::Error::other)?;
@@ -65,7 +65,7 @@ fn validate_reply(packet: &[u8], response: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-/// Переслать запрос одному upstream-адресу с валидацией ответа и fallback на TCP при TC=1.
+/// Forward a query to one upstream with reply validation and TCP fallback on TC=1.
 fn exchange_with_fns(
     packet: &[u8],
     transport: Transport,
@@ -77,7 +77,7 @@ fn exchange_with_fns(
             let reply = send_udp(packet)?;
             validate_reply(packet, &reply)?;
             if reply.len() > dns::MAX_UDP_EDNS {
-                // Ответ превысил буфер recv; пробуем получить целиком по TCP.
+                // Reply exceeded the recv buffer; retry over TCP for the full message.
                 let tcp_reply = send_tcp(packet)?;
                 validate_reply(packet, &tcp_reply)?;
                 return Ok(tcp_reply);
@@ -98,7 +98,7 @@ fn exchange_with_fns(
     }
 }
 
-/// Разобрать адрес upstream без обращения к системному DNS, если это IP или `ip:port`.
+/// Parse an upstream address without invoking system DNS for IP or `ip:port` entries.
 fn resolve_upstream_addrs(upstream: &str) -> io::Result<Vec<SocketAddr>> {
     if let Ok(addr) = upstream.parse::<SocketAddr>() {
         return Ok(vec![addr]);
@@ -160,7 +160,7 @@ fn udp(packet: &[u8], address: SocketAddr) -> io::Result<Vec<u8>> {
     socket.connect(address)?;
     socket.send(packet)?;
     let deadline = Instant::now() + UPSTREAM_TIMEOUT;
-    // +1 байт позволяет обнаружить ответ > 4096 без аллокации 64 КиБ в куче на каждый запрос.
+    // +1 byte detects replies > 4096 without allocating 64 KiB on the heap per query.
     let mut response = [0u8; dns::MAX_UDP_EDNS + 1];
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -207,7 +207,7 @@ mod tests {
         let req = packet(0x1234, 0x0100);
         let mut tcp_called = false;
 
-        // Короткий ответ с выставленным битом TC.
+        // Short reply with TC bit set.
         let res = exchange_with_fns(
             &req,
             Transport::Udp,
@@ -220,7 +220,7 @@ mod tests {
         assert!(res.is_err());
         assert!(!tcp_called);
 
-        // Несовпавший ID с выставленным битом TC.
+        // Mismatched ID with TC bit set.
         let res = exchange_with_fns(
             &req,
             Transport::Udp,
@@ -258,7 +258,7 @@ mod tests {
         .unwrap();
         assert_eq!(fallback, truncated);
 
-        // Невалидный TCP-ответ не должен подменять валидный truncated UDP-ответ.
+        // An invalid TCP reply must not replace a valid truncated UDP reply.
         let fallback_bad_tcp = exchange_with_fns(
             &req,
             Transport::Udp,

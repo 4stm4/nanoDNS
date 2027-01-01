@@ -1,6 +1,6 @@
-//! Список блокировки доменов (ad/tracking blocking).
+//! Domain blocklist (ad/tracking blocking).
 //!
-//! Формат файла — одна строка = один домен:
+//! File format — one domain per line:
 //!
 //! ```text
 //! ads.doubleclick.net
@@ -8,25 +8,25 @@
 //! *.adserver.com
 //! ```
 //!
-//! Поддерживается wildcard `*.domain`: блокируется и сам `domain`, и любые его
-//! поддомены. Пустые строки и строки с `#` игнорируются.
+//! Wildcard `*.domain` blocks both `domain` itself and any subdomain.
+//! Blank lines and lines starting with `#` are ignored.
 //!
-//! Списки бывают большими (StevenBlack/AdGuard ~150k доменов), поэтому и точные
-//! совпадения, и базовые домены wildcard-правил хранятся в `HashSet`.
+//! Lists can be large (~150k domains), so both exact entries and wildcard
+//! base domains are stored in `HashSet`.
 
 use std::collections::HashSet;
 
-/// Разобранный список блокировки.
+/// Parsed blocklist.
 #[derive(Debug, Default)]
 pub struct Blocklist {
-    /// Точные домены.
+    /// Exact domains.
     exact: HashSet<String>,
-    /// Базовые домены для wildcard-правил `*.domain` (блокируют сам домен и поддомены).
+    /// Base domains for `*.domain` wildcard rules (match base domain and subdomains).
     wildcards: HashSet<String>,
 }
 
 impl Blocklist {
-    /// Заблокирован ли домен (имя ожидается в нижнем регистре, без точки в конце).
+    /// Return whether a domain is blocked (expected lowercased, without trailing dot).
     pub fn is_blocked(&self, name: &str) -> bool {
         if self.exact.contains(name) || self.wildcards.contains(name) {
             return true;
@@ -41,18 +41,18 @@ impl Blocklist {
         false
     }
 
-    /// Сколько уникальных правил в списке (точные + wildcard).
+    /// Number of unique rules in the list (exact + wildcard).
     pub fn len(&self) -> usize {
         self.exact.len() + self.wildcards.len()
     }
 
-    /// Пуст ли список.
+    /// Return whether the list is empty.
     pub fn is_empty(&self) -> bool {
         self.exact.is_empty() && self.wildcards.is_empty()
     }
 }
 
-/// Разобрать содержимое списка блокировки.
+/// Parse blocklist text.
 pub fn parse(text: &str) -> Blocklist {
     let mut list = Blocklist::default();
     for raw in text.lines() {
@@ -92,10 +92,10 @@ mod tests {
     fn wildcard_match() {
         let list = parse("*.adserver.com\n");
         assert_eq!(list.len(), 1);
-        assert!(list.is_blocked("adserver.com")); // базовый домен
-        assert!(list.is_blocked("a.adserver.com")); // поддомен
-        assert!(list.is_blocked("x.y.adserver.com")); // вложенный поддомен
-        assert!(!list.is_blocked("notadserver.com")); // не суффикс по метке
+        assert!(list.is_blocked("adserver.com")); // base domain
+        assert!(list.is_blocked("a.adserver.com")); // subdomain
+        assert!(list.is_blocked("x.y.adserver.com")); // nested subdomain
+        assert!(!list.is_blocked("notadserver.com")); // not a label suffix
         assert!(!list.is_blocked("adserver.com.evil.net"));
     }
 

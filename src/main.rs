@@ -1,10 +1,42 @@
-//! nanodns — минимальный DNS-сервер для локальной Wi-Fi сети TinyWifi.
+//! nanodns — minimal DNS server for small local networks.
 //!
-//! Запуск:
+//! Usage:
 //!   nanodns --config ./config.example
 //!
-//! Если --config не передан, используется /etc/nanodns/config.
-//! Если файла нет — применяются встроенные дефолты.
+//! If --config is omitted, /etc/nanodns/config is used.
+//! If that default file is missing, built-in defaults apply.
+
+/// Write an informational line to stdout, ignoring write/broken-pipe errors.
+#[cfg(not(test))]
+macro_rules! log_info {
+    ($($arg:tt)*) => {{
+        use std::io::Write;
+        let _ = writeln!(std::io::stdout(), $($arg)*);
+    }};
+}
+
+#[cfg(test)]
+macro_rules! log_info {
+    ($($arg:tt)*) => {{
+        println!($($arg)*);
+    }};
+}
+
+/// Write an error line to stderr, ignoring write/broken-pipe errors.
+#[cfg(not(test))]
+macro_rules! log_err {
+    ($($arg:tt)*) => {{
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+
+#[cfg(test)]
+macro_rules! log_err {
+    ($($arg:tt)*) => {{
+        eprintln!($($arg)*);
+    }};
+}
 
 mod blocklist;
 mod cache;
@@ -17,7 +49,7 @@ mod server;
 
 use config::{BlockResponse, Config};
 
-/// Путь к конфигу по умолчанию.
+/// Default config file path.
 const DEFAULT_CONFIG_PATH: &str = "/etc/nanodns/config";
 
 fn main() {
@@ -26,46 +58,47 @@ fn main() {
     let config = match load_config(&config_path, explicit_config) {
         Ok(cfg) => cfg,
         Err(e) => {
-            eprintln!("nanodns: failed to load config {}: {}", config_path, e);
+            log_err!("nanodns: failed to load config {}: {}", config_path, e);
             std::process::exit(1);
         }
     };
 
-    // Стартовый лог (адрес и фактически привязанный порт логирует server::run).
-    println!("nanodns: starting");
-    println!("nanodns: config: {}", config_path);
-    println!("nanodns: local zone: {}", config.domain);
-    println!("nanodns: upstream: {}", config.upstream.join(", "));
+    // Startup summary (the bound address and port are logged by server::run).
+    log_info!("nanodns: starting");
+    log_info!("nanodns: config: {}", config_path);
+    log_info!("nanodns: local zone: {}", config.domain);
+    log_info!("nanodns: upstream: {}", config.upstream.join(", "));
     if let Some(path) = &config.upstream_file {
-        println!("nanodns: upstream_file: {}", path);
+        log_info!("nanodns: upstream_file: {}", path);
     }
     if config.cache {
-        println!(
+        log_info!(
             "nanodns: cache: on (max_entries={}, ttl={}s)",
-            config.cache_max_entries, config.cache_ttl
+            config.cache_max_entries,
+            config.cache_ttl
         );
     } else {
-        println!("nanodns: cache: off");
+        log_info!("nanodns: cache: off");
     }
-    println!("nanodns: max_inflight: {}", config.max_inflight);
+    log_info!("nanodns: max_inflight: {}", config.max_inflight);
     if let Some(path) = &config.block_file {
         let what = match config.block_response {
             BlockResponse::NxDomain => "NXDOMAIN".to_string(),
             BlockResponse::Ip(ip) => ip.to_string(),
         };
-        println!("nanodns: blocklist: {} -> {}", path, what);
+        log_info!("nanodns: blocklist: {} -> {}", path, what);
     }
     if config.captive {
-        println!("nanodns: captive mode ON -> {}", config.captive_ip);
+        log_info!("nanodns: captive mode ON -> {}", config.captive_ip);
     }
 
     if let Err(e) = server::run(config) {
-        eprintln!("nanodns: fatal server error: {}", e);
+        log_err!("nanodns: fatal server error: {}", e);
         std::process::exit(1);
     }
 }
 
-/// Разобрать аргументы и вернуть `(путь к конфигу, задан ли --config явно)`.
+/// Parse CLI arguments and return `(config_path, was_config_explicit)`.
 fn parse_args(args: impl Iterator<Item = String>) -> (String, bool) {
     let mut args = args;
     let mut config_path = DEFAULT_CONFIG_PATH.to_string();
@@ -77,20 +110,20 @@ fn parse_args(args: impl Iterator<Item = String>) -> (String, bool) {
                     config_path = path;
                     explicit = true;
                 } else {
-                    eprintln!(
+                    log_err!(
                         "nanodns: --config requires a value, keeping {}",
                         config_path
                     );
                 }
             }
             "-h" | "--help" => {
-                println!("Usage: nanodns [--config <path>]");
+                log_info!("Usage: nanodns [--config <path>]");
                 std::process::exit(0);
             }
             other => {
                 if let Some(path) = other.strip_prefix("--config=") {
                     if path.is_empty() {
-                        eprintln!(
+                        log_err!(
                             "nanodns: --config= requires a value, keeping {}",
                             config_path
                         );
@@ -99,7 +132,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> (String, bool) {
                         explicit = true;
                     }
                 } else {
-                    eprintln!("nanodns: unknown argument: {}", other);
+                    log_err!("nanodns: unknown argument: {}", other);
                 }
             }
         }
@@ -107,7 +140,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> (String, bool) {
     (config_path, explicit)
 }
 
-/// Загрузить конфиг из файла; дефолты используются только если файл по умолчанию отсутствует.
+/// Load config from disk; built-in defaults apply only when the default file is missing.
 fn load_config(path: &str, explicit: bool) -> Result<Config, Box<dyn std::error::Error>> {
     match Config::from_file(path) {
         Ok(cfg) => Ok(cfg),
@@ -116,7 +149,7 @@ fn load_config(path: &str, explicit: bool) -> Result<Config, Box<dyn std::error:
                 .downcast_ref::<std::io::Error>()
                 .is_some_and(|io_err| io_err.kind() == std::io::ErrorKind::NotFound);
             if is_not_found && !explicit {
-                eprintln!("nanodns: config {} not found, using defaults", path);
+                log_err!("nanodns: config {} not found, using defaults", path);
                 Ok(Config::default())
             } else {
                 Err(e)

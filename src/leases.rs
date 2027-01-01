@@ -1,20 +1,20 @@
-//! Чтение DHCP leases.
+//! DHCP lease file parsing.
 //!
-//! Формат файла (одна аренда на строку):
+//! File format (one lease per line):
 //!
 //! ```text
 //! aa:bb:cc:dd:ee:ff 192.168.4.23 phone 1780310000
 //! 11:22:33:44:55:66 192.168.4.42 laptop 1780310000
 //! ```
 //!
-//! Поля: MAC, IP, hostname, expiry (unix-время, необязательно).
-//! `expiry == 0` трактуется как «бессрочно» (static lease).
+//! Fields: MAC, IP, hostname, expiry (optional unix timestamp).
+//! `expiry == 0` means the lease never expires (static lease).
 
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Одна аренда: адрес, имя и срок истечения (unix-секунды; 0 = бессрочно).
+/// Single DHCP lease: IPv4 address, hostname, and expiry (unix seconds; 0 = never).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Lease {
     pub ip: Ipv4Addr,
@@ -22,7 +22,7 @@ pub struct Lease {
     pub expires_at: u64,
 }
 
-/// Текущее unix-время в секундах.
+/// Current unix timestamp in seconds.
 pub fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -30,7 +30,7 @@ pub fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
-/// Разобрать содержимое lease-файла. Битые и истёкшие строки пропускаются.
+/// Parse lease file contents; malformed and expired lines are skipped.
 pub fn parse(text: &str) -> HashMap<String, Lease> {
     let now = unix_now();
     let mut map = HashMap::new();
@@ -40,7 +40,7 @@ pub fn parse(text: &str) -> HashMap<String, Lease> {
             continue;
         }
         let fields: Vec<&str> = line.split_whitespace().collect();
-        // Нужны хотя бы MAC, IP, hostname.
+        // Require at least MAC, IP, and hostname.
         if fields.len() < 3 {
             continue;
         }
@@ -51,7 +51,7 @@ pub fn parse(text: &str) -> HashMap<String, Lease> {
         if hostname.is_empty() || hostname == "*" {
             continue;
         }
-        // expiry необязателен; отсутствие = 0 (бессрочно), невалидное значение — пропускаем строку.
+        // expiry is optional (omitted = 0 / never); skip malformed values.
         let expires_at = match fields.get(3) {
             None => 0,
             Some(s) => match s.parse::<u64>() {
@@ -59,7 +59,7 @@ pub fn parse(text: &str) -> HashMap<String, Lease> {
                 Err(_) => continue,
             },
         };
-        // Истёкшие аренды не загружаем.
+        // Skip already expired leases.
         if expires_at != 0 && expires_at <= now {
             continue;
         }
@@ -110,7 +110,7 @@ aa:bb:cc:dd:ee:ff not-an-ip phone 0
 
     #[test]
     fn skip_expired_lease() {
-        // expires_at в прошлом — аренда не загружается.
+        // expires_at in the past — lease is skipped.
         let text = "aa:bb:cc:dd:ee:ff 192.168.4.23 phone 1\n";
         assert!(parse(text).is_empty());
     }

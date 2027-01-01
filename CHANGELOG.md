@@ -25,23 +25,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   record names keep the first entry with a warning.
 - `blocklist` wildcards use a `HashSet` with O(labels) lookup and deduplicated
   rule counts.
-- `config` validates `upstream` entries and booleans strictly, ignores empty
-  `*_file=`/`upstream=` values, and rejects empty record names.
+- `config` validates `upstream` entries (including port > 0), non-empty
+  `domain`/`router_name`, positive `cache_max_entries`/`max_inflight`,
+  `cache_ttl` (<= 1 year), and booleans strictly; ignores empty
+  `*_file=`/`upstream=` values; and rejects empty record names.
 - `leases` skips malformed `expiry` timestamps instead of treating them as
   never-expiring and strips trailing dots from hostnames.
-- Runtime logs unified in English; `--config=<path>` and trailing CLI flags are
-  handled cleanly.
+- Unified comments (source and `config.example`) and runtime logs in English;
+  logging ignores broken-pipe/write errors; `--config=<path>` and trailing CLI
+  flags are handled cleanly.
+- CI now runs `cargo clippy --all-targets -- -D warnings`.
+- Startup now exits non-zero on invalid config values or an explicitly passed
+  missing `--config`, using defaults only when the default config file is absent.
+- `README.md` updated to clarify config error handling, blocklist format, and
+  resolution order (with `UDP and TCP` moved above `License`).
 
 ### Fixed
 - Fixed off-by-one in max DNS name length validation (now accounts for the root
   zero byte, max 255 octets on the wire).
-- Validate UDP reply header/ID before retrying over TCP on `TC=1`.
-- Guard `inflight` counters with `Drop`, handle spawn/accept errors safely, add
-  TCP connection lifetime deadline, return `SERVFAIL` on UDP overload instead of
-  blocking the receive loop, return `FORMERR` when `QDCOUNT != 1`, and preserve
-  `AA` when truncating UDP responses.
+- Validate UDP reply header, ID, opcode, and question before retrying over TCP
+  on `TC=1` or oversized (`> 4096` bytes) replies; loop UDP `recv` and enforce
+  a total deadline on upstream TCP reads.
+- Do not cache `QR=0` or EDNS0 extended RCODE replies (such as `BADVERS`).
+- Avoid TOCTOU and overlapping hot-reloads by reading file content and `mtime`
+  from one handle, leaving `last_mtime` unset on startup read errors, and
+  guarding reloads with `ReloadGuard`; remove unused `load`/`load_result`
+  wrappers from `leases` and `blocklist`.
+- Precompute `domain_suffix`, check local-zone `NXDOMAIN` before cache lookups,
+  and reuse the cache for non-A/non-IN queries in captive mode when enabled.
+- Guard `inflight` counters with `Drop`, check `inflight` before allocating UDP
+  request buffers, handle spawn/accept errors safely, log unexpected TCP
+  listener exit, add TCP connection lifetime deadline, return `SERVFAIL` on UDP
+  overload, return header-only `FORMERR` (`QDCOUNT=0`) when `QDCOUNT != 1`,
+  align `skip_name` max length to 254, and preserve `AA` when truncating UDP
+  responses.
 - Avoid evicting unrelated cache entries when updating an existing key at
-  capacity, and only sweep expired entries when full.
+  capacity, sweep expired entries only when full, and guard cache `ttl` against
+  zero and `Instant` overflow.
 - Avoid blocking system DNS lookups for numeric `upstream` entries.
 
 ## [0.4.0]

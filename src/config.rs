@@ -1,11 +1,11 @@
-//! Чтение конфигурации в формате key=value (без TOML/JSON).
+//! Configuration parser for simple `key=value` format (no TOML/JSON).
 //!
-//! Неизвестные ключи и пустые строки игнорируются, строки с `#` — комментарии.
+//! Unknown keys and blank lines are ignored; lines starting with `#` are comments.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
-/// Статическая A-запись из конфига.
+/// Static A record defined in the config.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StaticRecord {
     pub name: String,
@@ -13,16 +13,16 @@ pub struct StaticRecord {
     pub ttl: u32,
 }
 
-/// Что отдавать на заблокированный домен.
+/// Response action for blocked domains.
 #[derive(Debug, Clone, PartialEq)]
 pub enum BlockResponse {
-    /// Вернуть A-запись с заданным IP (sinkhole, например 0.0.0.0).
+    /// Reply with an A record containing the given sinkhole IP (e.g. 0.0.0.0).
     Ip(Ipv4Addr),
-    /// Вернуть NXDOMAIN.
+    /// Reply with NXDOMAIN.
     NxDomain,
 }
 
-/// Полная конфигурация сервера.
+/// Full server configuration.
 #[derive(Debug, Clone)]
 pub struct Config {
     pub listen: String,
@@ -44,7 +44,7 @@ pub struct Config {
 }
 
 impl Default for Config {
-    /// Дефолты на случай отсутствия файла конфига.
+    /// Built-in defaults used when the default config file is missing.
     fn default() -> Self {
         Config {
             listen: "0.0.0.0:5353".to_string(),
@@ -67,31 +67,30 @@ impl Default for Config {
     }
 }
 
-/// Нормализовать доменное имя: нижний регистр и без завершающей точки.
+/// Normalize a domain name: lowercase and strip trailing dots.
 fn normalize_name(s: &str) -> String {
     s.trim().trim_end_matches('.').to_ascii_lowercase()
 }
 
 impl Config {
-    /// Полное доменное имя роутера, например "router.lan".
+    /// Full router domain name, e.g. "router.lan".
     pub fn router_fqdn(&self) -> String {
         format!("{}.{}", self.router_name, self.domain)
     }
 
-    /// Прочитать и разобрать конфиг из файла.
+    /// Read and parse config from a file.
     pub fn from_file(path: &str) -> Result<Config, Box<dyn std::error::Error>> {
         let text = std::fs::read_to_string(path)?;
         Config::parse(&text)
     }
 
-    /// Разобрать конфиг из строки. Поверх дефолтов накладываются заданные ключи.
+    /// Parse config text, overriding built-in defaults with provided keys.
     pub fn parse(text: &str) -> Result<Config, Box<dyn std::error::Error>> {
         let mut cfg = Config::default();
-        // upstream накапливаем сами, поэтому начинаем с пустого списка,
-        // если в конфиге встретится хотя бы один upstream.
+        // Accumulate upstream entries separately; replace default only if at least one is provided.
         let mut upstream: Vec<String> = Vec::new();
         let mut records: Vec<StaticRecord> = Vec::new();
-        // Простые ключи складываем в map, чтобы последнее значение побеждало.
+        // Store scalar keys in a map so the last occurrence wins.
         let mut simple: HashMap<String, String> = HashMap::new();
 
         for (lineno, raw) in text.lines().enumerate() {
@@ -100,7 +99,7 @@ impl Config {
                 continue;
             }
             let Some((key, value)) = line.split_once('=') else {
-                eprintln!(
+                log_err!(
                     "config: line {}: missing '=', skipping: {}",
                     lineno + 1,
                     line
@@ -112,12 +111,12 @@ impl Config {
             match key {
                 "upstream" => {
                     if value.is_empty() {
-                        eprintln!("config: line {}: empty upstream, skipping", lineno + 1);
+                        log_err!("config: line {}: empty upstream, skipping", lineno + 1);
                     } else {
                         match normalize_upstream(value) {
                             Ok((addr, uses_hostname)) => {
                                 if uses_hostname {
-                                    eprintln!(
+                                    log_err!(
                                         "config: line {}: hostname upstream '{}' uses blocking system DNS without timeout",
                                         lineno + 1,
                                         value
@@ -140,7 +139,7 @@ impl Config {
                 "record" => match parse_record(value) {
                     Ok(rec) => {
                         if records.iter().any(|existing| existing.name == rec.name) {
-                            eprintln!(
+                            log_err!(
                                 "config: line {}: duplicate record '{}', keeping first entry",
                                 lineno + 1,
                                 rec.name
@@ -149,7 +148,7 @@ impl Config {
                             records.push(rec);
                         }
                     }
-                    Err(e) => eprintln!(
+                    Err(e) => log_err!(
                         "config: line {}: invalid record '{}': {}",
                         lineno + 1,
                         value,
@@ -235,11 +234,11 @@ fn non_empty(value: Option<&String>) -> Option<String> {
     value.filter(|v| !v.is_empty()).cloned()
 }
 
-/// Максимальный допустимый TTL кэша (1 год), чтобы избежать переполнения `Instant`.
+/// Maximum allowed cache TTL (1 year) to avoid `Instant` overflow.
 const MAX_CACHE_TTL_SECS: u64 = 86_400 * 365;
 
-/// Проверить и нормализовать upstream (`ip:port`, голый `ip` -> порт 53, либо `host:port`).
-/// Возвращает `(normalized, uses_hostname)`.
+/// Validate and normalize an upstream (`ip:port`, bare `ip` -> port 53, or `host:port`).
+/// Returns `(normalized, uses_hostname)`.
 fn normalize_upstream(value: &str) -> Result<(String, bool), &'static str> {
     if let Ok(addr) = value.parse::<SocketAddr>() {
         if addr.port() == 0 {
@@ -262,7 +261,7 @@ fn normalize_upstream(value: &str) -> Result<(String, bool), &'static str> {
     Err("expected ip, ip:port, or host:port")
 }
 
-/// Разобрать булево значение ("true"/"1"/"yes"/"on" или "false"/"0"/"no"/"off").
+/// Parse a boolean value ("true"/"1"/"yes"/"on" or "false"/"0"/"no"/"off").
 fn parse_bool(v: &str) -> Result<bool, &'static str> {
     match v.to_ascii_lowercase().as_str() {
         "true" | "1" | "yes" | "on" => Ok(true),
@@ -271,7 +270,7 @@ fn parse_bool(v: &str) -> Result<bool, &'static str> {
     }
 }
 
-/// Разобрать одну запись формата `name,A,ip,ttl`.
+/// Parse a single static record formatted as `name,A,ip,ttl`.
 fn parse_record(value: &str) -> Result<StaticRecord, Box<dyn std::error::Error>> {
     let parts: Vec<&str> = value.split(',').map(|s| s.trim()).collect();
     if parts.len() != 4 {
@@ -378,14 +377,14 @@ record=router.lan,A,192.168.4.1,60
 
     #[test]
     fn comments_and_blank_lines_ignored() {
-        let text = "# комментарий\n\n   \ndomain=home\n";
+        let text = "# comment\n\n   \ndomain=home\n";
         let cfg = Config::parse(text).unwrap();
         assert_eq!(cfg.domain, "home");
     }
 
     #[test]
     fn bad_record_does_not_fail_parse() {
-        // Плохая запись логируется и пропускается, конфиг остаётся валидным.
+        // Invalid records are logged and skipped while keeping the config valid.
         let text = "record=broken\nrecord=,A,10.0.0.2,30\nrecord=ok.lan,A,10.0.0.1,30\n";
         let cfg = Config::parse(text).unwrap();
         assert_eq!(cfg.records.len(), 1);

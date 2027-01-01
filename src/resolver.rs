@@ -1,22 +1,20 @@
-//! Resolver: принимает разобранный запрос и решает, как на него ответить.
+//! Resolver: decides how to answer a parsed DNS query.
 //!
-//! Порядок обработки (строго):
-//!   1. captive mode (если включён)
-//!   2. статические записи из конфига
-//!   3. router_name.domain (fallback, если не переопределён статической записью)
-//!   4. leases из lease_file
-//!   5. blocklist (если задан block_file)
-//!   6. локальная зона без записи (authoritative NXDOMAIN)
-//!   7. cache (если включён)
-//!   8. форвард на upstream (из upstream_file, если задан и непуст, иначе config.upstream)
-//!   9. SERVFAIL (если upstream недоступен)
+//! Resolution order (strict):
+//!   1. captive mode (if enabled)
+//!   2. static records from config
+//!   3. router_name.domain (fallback if not overridden by a static record)
+//!   4. leases from lease_file
+//!   5. blocklist (if block_file is set)
+//!   6. local zone with no matching record (authoritative NXDOMAIN)
+//!   7. cache (if enabled)
+//!   8. forward to upstream (upstream_file if present and non-empty, else config.upstream)
+//!   9. SERVFAIL (if upstream is unreachable)
 //!
-//! Resolver сознательно отделён от парсинга пакетов (модуль `dns`).
-//!
-//! Все методы берут `&self` (внутренняя изменяемость через `Mutex`), чтобы
-//! резолвер можно было шарить между потоками в `Arc`. Форвард на upstream
-//! выполняется БЕЗ удержания блокировок, чтобы медленный upstream не блокировал
-//! локальный резолвинг других запросов.
+//! Decoupled from packet parsing (`dns`). All methods take `&self` using
+//! interior mutability (`Mutex`) so the resolver can be shared via `Arc`.
+//! Upstream forwarding runs without holding any locks so a slow upstream never
+//! blocks local lookups.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -32,10 +30,10 @@ use crate::dns::{self, Query};
 use crate::forward::{self, Transport};
 use crate::leases::{self, Lease};
 
-/// Как часто разрешено проверять mtime файлов (не чаще, чем раз в N).
+/// Minimum interval between file mtime checks.
 const RELOAD_INTERVAL: Duration = Duration::from_secs(2);
 
-/// Общее состояние перезагружаемого по mtime файла.
+/// Shared state for an mtime-reloaded file.
 struct FileState<T> {
     path: Option<String>,
     data: T,
@@ -44,7 +42,7 @@ struct FileState<T> {
     in_progress: bool,
 }
 
-/// Сбрасывает `in_progress`, даже если парсинг или callback завершились паникой.
+/// Clears `in_progress` even if parsing or the callback panics.
 struct ReloadGuard<'a, T>(&'a Mutex<FileState<T>>);
 
 impl<T> Drop for ReloadGuard<'_, T> {
@@ -55,7 +53,7 @@ impl<T> Drop for ReloadGuard<'_, T> {
     }
 }
 
-/// Открыть файл один раз и прочитать содержимое вместе с `mtime` того же inode (без TOCTOU).
+/// Open a file once and read its content together with the same inode's `mtime` (no TOCTOU).
 fn read_file_with_mtime(path: &str) -> std::io::Result<(String, SystemTime)> {
     let mut file = File::open(path)?;
     let mtime = file.metadata()?.modified()?;
@@ -64,7 +62,7 @@ fn read_file_with_mtime(path: &str) -> std::io::Result<(String, SystemTime)> {
     Ok((text, mtime))
 }
 
-/// Загрузить начальное состояние файла; `last_mtime` запоминаем только при успешном чтении.
+/// Load initial file state; record `last_mtime` only when reading succeeds.
 fn load_initial_state<T>(
     path: Option<String>,
     label: &str,
@@ -75,7 +73,7 @@ fn load_initial_state<T>(
         Some(p) => match read_file_with_mtime(p) {
             Ok((text, mtime)) => (parse_fn(&text), Some(mtime)),
             Err(e) => {
-                eprintln!("{label}: failed to read {p}: {e} (skipping)");
+                log_err!("{label}: failed to read {p}: {e} (skipping)");
                 (empty_fn(), None)
             }
         },
@@ -90,9 +88,9 @@ fn load_initial_state<T>(
     })
 }
 
-/// Перезагрузить файл без удержания блокировки на время дискового I/O и парсинга.
-/// Флаг `in_progress` не допускает перекрывающихся загрузок и перезаписи свежих данных старыми.
-/// При временной ошибке чтения сохраняем прежнее рабочее состояние.
+/// Reload a file without holding its mutex during disk I/O and parsing.
+/// `in_progress` prevents overlapping reloads and stale overwrites.
+/// Transient read errors preserve the previous working state.
 fn maybe_reload<T>(
     mutex: &Mutex<FileState<T>>,
     label: &str,
@@ -124,7 +122,7 @@ fn maybe_reload<T>(
                 let mut state = mutex.lock().unwrap();
                 state.data = empty();
                 state.last_mtime = None;
-                eprintln!("{label}: file {path} removed, clearing cached entries");
+                log_err!("{label}: file {path} removed, clearing cached entries");
             }
             return;
         }
@@ -152,12 +150,12 @@ fn maybe_reload<T>(
                 state.data = empty();
                 state.last_mtime = None;
             }
-            eprintln!("{label}: failed to reload {path}: {e} (keeping previous data)");
+            log_err!("{label}: failed to reload {path}: {e} (keeping previous data)");
         }
     }
 }
 
-/// Разобрать `upstream_file`: поддерживаются как `ip:port`, так и голые IP (порт 53).
+/// Parse `upstream_file`: supports `ip:port` entries and bare IPs (port 53).
 fn parse_upstreams(text: &str) -> Vec<String> {
     let mut servers = Vec::new();
     for raw in text.lines() {
@@ -174,7 +172,7 @@ fn parse_upstreams(text: &str) -> Vec<String> {
     servers
 }
 
-/// Стоит ли кэшировать ответ upstream (QR=1, не усечённый и только NOERROR/NXDOMAIN с учётом EDNS0).
+/// Return whether an upstream reply is cacheable (QR=1, not truncated, NOERROR/NXDOMAIN including EDNS0).
 fn should_cache_response(resp: &[u8]) -> bool {
     if resp.len() < 12 || resp[2] & 0x80 == 0 || resp[2] & 2 != 0 {
         return false;
@@ -187,7 +185,7 @@ fn should_cache_response(resp: &[u8]) -> bool {
     )
 }
 
-/// Состояние резолвера: конфиг, leases, blocklist, upstream_file и кэш.
+/// Resolver state: config, leases, blocklist, upstream_file, and cache.
 pub struct Resolver {
     config: Config,
     leases: Mutex<FileState<HashMap<String, Lease>>>,
@@ -199,7 +197,7 @@ pub struct Resolver {
 }
 
 impl Resolver {
-    /// Собрать резолвер. Leases/blocklist/upstream_file читаются здесь же (отсутствие не фатально).
+    /// Build a resolver; missing lease/blocklist/upstream files are non-fatal.
     pub fn new(config: Config) -> Self {
         let leases = load_initial_state(
             config.lease_file.clone(),
@@ -216,7 +214,7 @@ impl Resolver {
         {
             let list = &blocklist.lock().unwrap().data;
             if !list.is_empty() {
-                println!("blocklist: loaded {} rules", list.len());
+                log_info!("blocklist: loaded {} rules", list.len());
             }
         }
         let upstreams = load_initial_state(
@@ -244,7 +242,7 @@ impl Resolver {
         }
     }
 
-    /// Заблокирован ли домен (с учётом возможной перезагрузки файла).
+    /// Check whether a domain is blocked (reloading the blocklist file if needed).
     fn is_blocked(&self, name: &str) -> bool {
         maybe_reload(
             &self.blocklist,
@@ -252,13 +250,13 @@ impl Resolver {
             None,
             blocklist::parse,
             |path, list| {
-                println!("blocklist: reloaded {} ({} rules)", path, list.len());
+                log_info!("blocklist: reloaded {} ({} rules)", path, list.len());
             },
         );
         self.blocklist.lock().unwrap().data.is_blocked(name)
     }
 
-    /// Вернуть актуальный список upstream (из `upstream_file` либо из конфига).
+    /// Return active upstreams (`upstream_file` if non-empty, otherwise `config.upstream`).
     fn current_upstreams(&self) -> Vec<String> {
         maybe_reload(
             &self.upstreams,
@@ -266,7 +264,7 @@ impl Resolver {
             Some(Vec::new),
             parse_upstreams,
             |path, servers| {
-                println!("upstream: reloaded {} ({} servers)", path, servers.len());
+                log_info!("upstream: reloaded {} ({} servers)", path, servers.len());
             },
         );
         let guard = self.upstreams.lock().unwrap();
@@ -277,32 +275,32 @@ impl Resolver {
         }
     }
 
-    /// Является ли имя частью локальной зоны (domain или *.domain).
+    /// Return whether `name` belongs to the local zone (`domain` or `*.domain`).
     fn is_local_zone(&self, name: &str) -> bool {
         name == self.config.domain || name.ends_with(&self.domain_suffix)
     }
 
-    /// Найти локальную A-запись (static / router / leases) без учёта кэша.
+    /// Look up a local A record (static / router / leases) bypassing the cache.
     fn local_a(&self, name: &str) -> Option<(Ipv4Addr, u32)> {
-        // 2. статические записи (могут переопределить TTL/IP router_fqdn)
+        // 2. Static records (may override router_fqdn IP/TTL).
         for rec in &self.config.records {
             if rec.name == name {
                 return Some((rec.ip, rec.ttl));
             }
         }
-        // 3. router
+        // 3. Router record.
         if name == self.router_fqdn {
             return Some((self.config.router_ip, 60));
         }
-        // 4. leases: hostname = имя без суффикса ".domain"
+        // 4. Leases: hostname is the name with the ".domain" suffix stripped.
         if let Some(host) = name.strip_suffix(&self.domain_suffix) {
             maybe_reload(&self.leases, "leases", None, leases::parse, |path, _| {
-                println!("leases: reloaded {}", path);
+                log_info!("leases: reloaded {}", path);
             });
             let store = self.leases.lock().unwrap();
             if let Some(lease) = store.data.get(host) {
                 let now = leases::unix_now();
-                // Истёкшие аренды не резолвим (0 = бессрочно).
+                // Skip expired leases (0 = never expires).
                 if lease.expires_at == 0 || lease.expires_at > now {
                     return Some((lease.ip, 60));
                 }
@@ -311,9 +309,9 @@ impl Resolver {
         None
     }
 
-    /// Разрешить запрос и вернуть сырые байты ответа клиенту.
+    /// Resolve a query and return raw wire response bytes.
     ///
-    /// `raw` — оригинальный пакет (нужен для форвардинга без потерь).
+    /// `raw` is the original query packet forwarded verbatim to upstreams.
     pub fn resolve(&self, query: &Query, raw: &[u8], transport: Transport) -> Vec<u8> {
         let name = query.question.name.as_str();
         let qtype = query.question.qtype;
@@ -321,74 +319,73 @@ impl Resolver {
         let is_in = qclass == dns::CLASS_IN;
         let is_a_in = qtype == dns::TYPE_A && is_in;
 
-        // 1. captive mode: любой A/IN-запрос получает captive_ip.
-        // Не-A/не-IN в captive форвардим наружу (с использованием кэша, если он включён).
+        // 1. Captive mode: every A/IN query returns captive_ip;
+        // non-A/non-IN queries use cache if enabled, then forward upstream.
         if self.config.captive {
             if is_a_in {
-                println!("resolve: captive {} -> {}", name, self.config.captive_ip);
+                log_info!("resolve: captive {} -> {}", name, self.config.captive_ip);
                 return dns::build_a_response(query, self.config.captive_ip, 60, true);
             }
             return self.cached_or_forward(query, raw, transport);
         }
 
-        // 2-4. локальные записи (authoritative). Локальные имена приоритетнее
-        // блок-листа, чтобы случайно не заблокировать собственные сервисы.
+        // 2-4. Local records (authoritative). Local entries beat the blocklist
+        // so users cannot accidentally block their own services.
         if is_in && let Some((ip, ttl)) = self.local_a(name) {
             if is_a_in {
-                println!("resolve: local {} -> {}", name, ip);
+                log_info!("resolve: local {} -> {}", name, ip);
                 return dns::build_a_response(query, ip, ttl, true);
             }
-            // Для существующего локального имени на не-A запрос отдаём NODATA,
-            // чтобы AAAA/TXT и т.п. не утекали во внешний DNS.
+            // Return NODATA for non-A queries on existing local names so
+            // AAAA/TXT queries do not leak upstream.
             return dns::build_error_response(query, dns::RCODE_NOERROR, true);
         }
 
-        // Блок-лист: заблокированный домен не форвардим и не кэшируем.
+        // 5. Blocklist: blocked names are never forwarded or cached.
         if self.is_blocked(name) {
-            println!("resolve: blocked {}", name);
+            log_info!("resolve: blocked {}", name);
             return match self.config.block_response {
                 BlockResponse::NxDomain => {
                     dns::build_error_response(query, dns::RCODE_NXDOMAIN, true)
                 }
                 BlockResponse::Ip(ip) if is_a_in => dns::build_a_response(query, ip, 60, true),
-                // Не-A запрос к заблокированному домену — NODATA, чтобы не
-                // утекал наружу и не вызывал негативное кэширование NXDOMAIN для A.
+                // Non-A queries for sinkholed domains return NODATA so they do not
+                // leak upstream or trigger negative NXDOMAIN caching for A.
                 BlockResponse::Ip(_) => dns::build_error_response(query, dns::RCODE_NOERROR, true),
             };
         }
 
-        // Локальная зона без записи — NXDOMAIN (authoritative), наружу и в кэш не ходим.
+        // 6. Unknown name in the local zone -> authoritative NXDOMAIN.
         if is_in && self.is_local_zone(name) {
-            println!("resolve: NXDOMAIN {} (local zone, no record)", name);
+            log_info!("resolve: NXDOMAIN {} (local zone, no record)", name);
             return dns::build_error_response(query, dns::RCODE_NXDOMAIN, true);
         }
 
-        // 5-7. cache, иначе форвард на upstream или SERVFAIL.
+        // 7-9. Cache lookup, otherwise forward upstream or return SERVFAIL.
         self.cached_or_forward(query, raw, transport)
     }
 
-    /// Проверить кэш; при промахе переслать запрос наружу.
+    /// Return a cached reply if present, otherwise forward upstream.
     fn cached_or_forward(&self, query: &Query, raw: &[u8], transport: Transport) -> Vec<u8> {
         let name = query.question.name.as_str();
         let qtype = query.question.qtype;
         let qclass = query.question.qclass;
         if let Some(mut cached) = self.cache.lock().unwrap().get(name, qtype, qclass) {
-            // Подменяем DNS-id под текущий запрос.
+            // Rewrite DNS transaction ID to match the current query.
             let id = query.header.id.to_be_bytes();
             if cached.len() >= 2 {
                 cached[0] = id[0];
                 cached[1] = id[1];
             }
-            println!("resolve: cache hit {}", name);
+            log_info!("resolve: cache hit {}", name);
             return cached;
         }
         self.forward_or_servfail(query, raw, transport)
     }
 
-    /// Переслать запрос наружу; при успехе кэшировать, при неудаче — SERVFAIL.
+    /// Forward upstream and cache eligible responses; return SERVFAIL on failure.
     ///
-    /// Сетевой форвард выполняется без удержания блокировок; кэш лочим только
-    /// на короткую вставку результата.
+    /// Network I/O runs with no locks held; the cache mutex is only acquired for insertion.
     fn forward_or_servfail(&self, query: &Query, raw: &[u8], transport: Transport) -> Vec<u8> {
         let upstreams = self.current_upstreams();
         match forward::forward(raw, &upstreams, transport) {
@@ -404,8 +401,8 @@ impl Resolver {
                 resp
             }
             Err(e) => {
-                eprintln!("resolve: SERVFAIL {}: {}", query.question.name, e);
-                // SERVFAIL не authoritative.
+                log_err!("resolve: SERVFAIL {}: {}", query.question.name, e);
+                // SERVFAIL is not authoritative.
                 dns::build_error_response(query, dns::RCODE_SERVFAIL, false)
             }
         }
@@ -418,7 +415,7 @@ mod tests {
     use crate::config::StaticRecord;
     use crate::dns::{CLASS_IN, TYPE_A};
 
-    /// Собрать query-структуру напрямую для тестов резолва.
+    /// Build a Query directly for resolver unit tests.
     fn query(name: &str, qtype: u16) -> Query {
         Query {
             header: dns::Header {
@@ -437,7 +434,7 @@ mod tests {
         }
     }
 
-    /// Достать IPv4 из хвоста A-ответа.
+    /// Extract the IPv4 address from the end of an A response.
     fn answer_ip(resp: &[u8]) -> Ipv4Addr {
         let n = resp.len();
         Ipv4Addr::new(resp[n - 4], resp[n - 3], resp[n - 2], resp[n - 1])
@@ -461,7 +458,7 @@ mod tests {
         }
     }
 
-    /// Вставить аренду в leases-таблицу резолвера (для тестов).
+    /// Insert a lease directly into the resolver table for tests.
     fn insert_lease(r: &Resolver, host: &str, ip: Ipv4Addr, expires_at: u64) {
         r.leases.lock().unwrap().data.insert(
             host.to_string(),
@@ -473,7 +470,7 @@ mod tests {
         );
     }
 
-    /// Заменить blocklist резолвера разобранным из текста (для тестов).
+    /// Replace the resolver blocklist with parsed text for tests.
     fn set_blocklist(r: &Resolver, text: &str) {
         r.blocklist.lock().unwrap().data = crate::blocklist::parse(text);
     }
@@ -483,7 +480,7 @@ mod tests {
         let r = Resolver::new(base_config());
         let resp = r.resolve(&query("router.lan", TYPE_A), &[], Transport::Udp);
         assert_eq!(answer_ip(&resp), Ipv4Addr::new(192, 168, 4, 1));
-        // Локальный ответ — authoritative.
+        // Local answer must be authoritative.
         let flags = u16::from_be_bytes([resp[2], resp[3]]);
         assert_eq!(flags & 0x0400, 0x0400);
     }
@@ -506,7 +503,7 @@ mod tests {
     #[test]
     fn expired_lease_is_nxdomain() {
         let r = Resolver::new(base_config());
-        // expires_at = 1 (в прошлом) — аренда не должна резолвиться.
+        // expires_at = 1 (in the past) — lease must not resolve.
         insert_lease(&r, "ghostphone", Ipv4Addr::new(192, 168, 4, 99), 1);
         let resp = r.resolve(&query("ghostphone.lan", TYPE_A), &[], Transport::Udp);
         assert_eq!(rcode(&resp), dns::RCODE_NXDOMAIN);
@@ -521,7 +518,7 @@ mod tests {
 
     #[test]
     fn blocked_domain_returns_sinkhole_ip() {
-        let r = Resolver::new(base_config()); // block_response по умолчанию = 0.0.0.0
+        let r = Resolver::new(base_config()); // default block_response = 0.0.0.0
         set_blocklist(&r, "ads.doubleclick.net\n");
         let resp = r.resolve(&query("ads.doubleclick.net", TYPE_A), &[], Transport::Udp);
         assert_eq!(answer_ip(&resp), Ipv4Addr::UNSPECIFIED);
@@ -540,7 +537,7 @@ mod tests {
     #[test]
     fn local_record_beats_blocklist() {
         let r = Resolver::new(base_config());
-        // admin.lan есть в static records и одновременно в блок-листе.
+        // admin.lan is present in both static records and the blocklist.
         set_blocklist(&r, "admin.lan\n");
         let resp = r.resolve(&query("admin.lan", TYPE_A), &[], Transport::Udp);
         assert_eq!(answer_ip(&resp), Ipv4Addr::new(192, 168, 4, 5));
@@ -552,7 +549,7 @@ mod tests {
         cfg.captive = true;
         cfg.captive_ip = Ipv4Addr::new(10, 0, 0, 1);
         let r = Resolver::new(cfg);
-        // Даже для произвольного внешнего домена в captive — captive_ip.
+        // Even arbitrary external domains return captive_ip in captive mode.
         let resp = r.resolve(&query("example.com", TYPE_A), &[], Transport::Udp);
         assert_eq!(answer_ip(&resp), Ipv4Addr::new(10, 0, 0, 1));
     }
@@ -583,12 +580,12 @@ mod tests {
     fn local_zone_non_a_does_not_leak_upstream() {
         let r = Resolver::new(base_config());
         let type_aaaa = 28;
-        // Существующее локальное имя -> authoritative NODATA.
+        // Existing local name -> authoritative NODATA.
         let existing = r.resolve(&query("router.lan", type_aaaa), &[], Transport::Udp);
         assert_eq!(rcode(&existing), dns::RCODE_NOERROR);
         assert_eq!(u16::from_be_bytes([existing[6], existing[7]]), 0);
         assert_eq!(existing[2] & 0x04, 0x04);
-        // Несуществующее имя в локальной зоне -> authoritative NXDOMAIN.
+        // Missing name in local zone -> authoritative NXDOMAIN.
         let missing = r.resolve(&query("ghost.lan", type_aaaa), &[], Transport::Udp);
         assert_eq!(rcode(&missing), dns::RCODE_NXDOMAIN);
         assert_eq!(missing[2] & 0x04, 0x04);
@@ -671,7 +668,7 @@ mod tests {
         assert!(r.is_blocked("ads.example.com"));
 
         std::fs::remove_file(&path).unwrap();
-        // Принудительно истекаем RELOAD_INTERVAL.
+        // Force RELOAD_INTERVAL to elapse.
         r.blocklist.lock().unwrap().last_reload = Instant::now() - RELOAD_INTERVAL * 2;
         assert!(r.is_blocked("ads.example.com"));
     }

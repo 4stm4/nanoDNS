@@ -1,41 +1,41 @@
-# Пример конфигурации nanodns (формат key=value)
+# Example nanodns configuration (key=value format)
 
-# Адрес и порт прослушивания. Для разработки используем 5353 (порт 53 требует root).
+# Listen address and port. Development uses 5353 (port 53 requires root).
 listen=0.0.0.0:5353
 
-# Локальная зона
+# Local zone
 domain=lan
 
-# Имя и адрес роутера: router.lan -> router_ip
+# Router name and IPv4 address: router.lan -> router_ip
 router_name=router
 router_ip=192.168.4.1
 
-# Внешние DNS-серверы (можно указать несколько строк, опрашиваются по очереди)
+# Upstream DNS servers (multiple lines allowed, queried in order)
 upstream=1.1.1.1:53
 upstream=8.8.8.8:53
 
-# Файл с DHCP leases от nanodhcp
+# DHCP leases file from nanodhcp
 lease_file=/var/lib/nanodhcp/leases.txt
 
-# Кэш ответов (true/false)
+# Response cache (true/false)
 cache=true
-# Максимум записей в кэше и TTL (секунды)
+# Max cache entries and TTL (seconds)
 cache_max_entries=1024
 cache_ttl=60
 
-# Лимит одновременно обрабатываемых запросов (потоков)
+# Max concurrent requests (worker threads) per transport
 max_inflight=64
 
-# Блокировка доменов (ad/tracking). block_file — путь к списку доменов.
-# block_response — что отдавать: IP (sinkhole, напр. 0.0.0.0) или NXDOMAIN.
+# Domain blocking (ad/tracking). block_file is the path to a domain list.
+# block_response is either a sinkhole IP (e.g. 0.0.0.0) or NXDOMAIN.
 #block_file=/etc/nanodns/blocklist
 #block_response=0.0.0.0
 
-# Captive-режим: если true, любой A-запрос получает captive_ip
+# Captive mode: when true, every A/IN query returns captive_ip
 captive=false
 captive_ip=192.168.4.1
 
-# Статические записи: record=<имя>,<тип>,<значение>,<ttl>
+# Static records: record=<name>,<type>,<value>,<ttl>
 record=admin.lan,A,192.168.4.1,60
 record=router.lan,A,192.168.4.1,60
 

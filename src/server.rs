@@ -28,7 +28,7 @@ pub fn run(config: Config) -> Result<(), Box<dyn std::error::Error>> {
     let max_inflight = config.max_inflight.max(1);
     let udp = Arc::new(UdpSocket::bind(&config.listen)?);
     let tcp = TcpListener::bind(udp.local_addr()?)?;
-    println!("nanodns: listening on {} (UDP and TCP)", udp.local_addr()?);
+    log_info!("nanodns: listening on {} (UDP and TCP)", udp.local_addr()?);
     let resolver = Arc::new(Resolver::new(config));
     let tcp_resolver = Arc::clone(&resolver);
     // Keep independent limits so idle TCP clients cannot starve UDP.
@@ -42,7 +42,7 @@ pub fn run(config: Config) -> Result<(), Box<dyn std::error::Error>> {
         let (length, peer) = match udp.recv_from(&mut buffer) {
             Ok(received) => received,
             Err(error) => {
-                eprintln!("DNS UDP receive: {error}");
+                log_err!("DNS UDP receive: {error}");
                 continue;
             }
         };
@@ -58,7 +58,7 @@ pub fn run(config: Config) -> Result<(), Box<dyn std::error::Error>> {
             let _guard = guard;
             reply_udp(&worker_resolver, &worker_udp, &request, peer);
         }) {
-            eprintln!("DNS UDP spawn: {error}");
+            log_err!("DNS UDP spawn: {error}");
             reply_overloaded(&udp, &buffer[..length], peer);
         }
     }
@@ -79,7 +79,7 @@ fn reply_overloaded(socket: &UdpSocket, request: &[u8], peer: std::net::SocketAd
         return;
     };
     if let Err(error) = socket.send_to(&response, peer) {
-        eprintln!("DNS UDP send {peer}: {error}");
+        log_err!("DNS UDP send {peer}: {error}");
     }
 }
 
@@ -87,7 +87,7 @@ fn reply_udp(resolver: &Resolver, socket: &UdpSocket, request: &[u8], peer: std:
     if let Some(response) = reply(resolver, request, Transport::Udp)
         && let Err(error) = socket.send_to(&response, peer)
     {
-        eprintln!("DNS UDP send {peer}: {error}");
+        log_err!("DNS UDP send {peer}: {error}");
     }
 }
 
@@ -97,7 +97,7 @@ fn accept_tcp(listener: TcpListener, resolver: Arc<Resolver>, limit: usize) {
         let stream = match connection {
             Ok(stream) => stream,
             Err(error) => {
-                eprintln!("DNS TCP accept: {error}");
+                log_err!("DNS TCP accept: {error}");
                 thread::sleep(ACCEPT_ERROR_BACKOFF);
                 continue;
             }
@@ -112,10 +112,10 @@ fn accept_tcp(listener: TcpListener, resolver: Arc<Resolver>, limit: usize) {
             let _guard = guard;
             let _ = serve_tcp(stream, &resolver);
         }) {
-            eprintln!("DNS TCP spawn: {error}");
+            log_err!("DNS TCP spawn: {error}");
         }
     }
-    eprintln!("DNS TCP listener exited");
+    log_err!("DNS TCP listener exited");
 }
 
 fn serve_tcp(mut stream: TcpStream, resolver: &Resolver) -> io::Result<()> {
@@ -212,7 +212,7 @@ mod tests {
         assert_eq!(truncated[2] & 0x04, 0x04); // AA=1 preserved
         assert_eq!(u16::from_be_bytes([truncated[6], truncated[7]]), 0);
 
-        // С EDNS0 payload=1232 ответ длиной 600 байт не усекается.
+        // With EDNS0 payload=1232, a 600-byte response is not truncated.
         let mut edns_query = raw_query.to_vec();
         edns_query[10..12].copy_from_slice(&1u16.to_be_bytes());
         edns_query.push(0);

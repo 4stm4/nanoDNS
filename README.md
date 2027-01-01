@@ -173,8 +173,9 @@ first.
 ## Captive mode
 
 When `captive=true`, **every** A/IN query returns `captive_ip` (handy for a
-captive portal page). Queries that are **not A** or **not IN** are **forwarded**
-to upstream (a simple choice instead of returning NOTIMP).
+captive portal page). Queries that are **not A** or **not IN** are served from
+the cache when enabled, otherwise **forwarded** to upstream (a simple choice
+instead of returning NOTIMP).
 
 ## Current limitations (v0.4)
 

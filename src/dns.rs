@@ -1,20 +1,17 @@
-//! Парсинг и сборка DNS-пакетов.
+//! DNS packet parsing and serialization.
 //!
-//! Реализован минимум, нужный для MVP: заголовок, один question,
-//! доменное имя без compression, A-записи (QTYPE=1, QCLASS=IN).
-//!
-//! Парсинг и резолвинг намеренно разделены: этот модуль ничего не знает
-//! о конфиге, leases или upstream — только о байтах на проводе.
+//! Covers the minimal wire format needed by nanodns: header, single question,
+//! uncompressed question names, A records (QTYPE=1, QCLASS=IN), and EDNS0 OPT
+//! inspection. Parsing stays decoupled from config, leases, and upstreams.
 
 use std::net::Ipv4Addr;
 
-/// QTYPE A — адресная запись IPv4.
+/// QTYPE A — IPv4 address record.
 pub const TYPE_A: u16 = 1;
 /// QCLASS IN — Internet.
 pub const CLASS_IN: u16 = 1;
 
-// Коды ответа (RCODE) из заголовка DNS. Полный набор оставлен для читаемости
-// и будущего использования (captive non-A и т.п.), часть пока не задействована.
+// DNS response codes (RCODE). Full set kept for readability and future use.
 #[allow(dead_code)]
 pub const RCODE_NOERROR: u8 = 0;
 #[allow(dead_code)]
@@ -24,17 +21,16 @@ pub const RCODE_NXDOMAIN: u8 = 3;
 #[allow(dead_code)]
 pub const RCODE_NOTIMP: u8 = 4;
 
-/// Ошибки парсинга DNS-пакета. Они не фатальны для сервера —
-/// один плохой пакет логируется и пропускается.
+/// Non-fatal DNS packet parse errors; malformed packets are logged/dropped.
 #[derive(Debug)]
 pub enum DnsError {
-    /// Пакет короче 12 байт — нет даже заголовка.
+    /// Packet is shorter than the 12-byte DNS header.
     TooShort,
-    /// Неожиданный конец данных при чтении.
+    /// Unexpected end of packet while reading fields.
     UnexpectedEof,
-    /// Имя слишком длинное или зациклено.
+    /// Domain name is invalid, too long, or uses unsupported compression.
     BadName,
-    /// В пакете нет ни одного question.
+    /// Packet contains no question entries.
     NoQuestion,
 }
 
@@ -52,8 +48,7 @@ impl std::fmt::Display for DnsError {
 
 impl std::error::Error for DnsError {}
 
-/// Заголовок DNS-пакета (12 байт). Все поля парсятся для полноты,
-/// даже если в MVP читаются не все счётчики.
+/// DNS header (12 bytes). All counters are parsed even when not all are used.
 #[derive(Debug, Clone, Copy)]
 #[allow(dead_code)]
 pub struct Header {
@@ -66,34 +61,34 @@ pub struct Header {
 }
 
 impl Header {
-    /// Признак запроса (QR=0) против ответа (QR=1).
+    /// Return true for queries (QR=0) and false for responses (QR=1).
     pub fn is_query(&self) -> bool {
         self.flags & 0x8000 == 0
     }
 
-    /// OPCODE из флагов (0 = стандартный запрос).
+    /// OPCODE field from header flags (0 = standard query).
     pub fn opcode(&self) -> u8 {
         ((self.flags >> 11) & 0x0F) as u8
     }
 }
 
-/// Question-секция: имя + тип + класс.
+/// Question section: name, type, and class.
 #[derive(Debug, Clone)]
 pub struct Question {
-    /// Имя в нижнем регистре с точками между метками, например "router.lan".
+    /// Lowercased dot-separated domain name, e.g. "router.lan".
     pub name: String,
     pub qtype: u16,
     pub qclass: u16,
 }
 
-/// Разобранный запрос: заголовок + первый question.
+/// Parsed DNS query: header plus the first question.
 #[derive(Debug, Clone)]
 pub struct Query {
     pub header: Header,
     pub question: Question,
 }
 
-/// Прочитать заголовок DNS из начала буфера.
+/// Parse the 12-byte DNS header from the start of `buf`.
 pub fn parse_header(buf: &[u8]) -> Result<Header, DnsError> {
     if buf.len() < 12 {
         return Err(DnsError::TooShort);
@@ -108,9 +103,9 @@ pub fn parse_header(buf: &[u8]) -> Result<Header, DnsError> {
     })
 }
 
-/// Прочитать доменное имя из позиции `pos` без поддержки compression.
+/// Read a domain name starting at `pos` without compression pointer support.
 ///
-/// Возвращает имя в нижнем регистре и позицию сразу за именем.
+/// Returns the lowercased name and the offset immediately after the name.
 pub fn parse_name(buf: &[u8], mut pos: usize) -> Result<(String, usize), DnsError> {
     let mut labels: Vec<String> = Vec::new();
     let mut total = 0usize;
@@ -120,15 +115,15 @@ pub fn parse_name(buf: &[u8], mut pos: usize) -> Result<(String, usize), DnsErro
         if len == 0 {
             break;
         }
-        // Compression-указатель (старшие два бита) в question мы не поддерживаем.
+        // Compression pointers (top two bits set) are rejected in questions.
         if len & 0xC0 != 0 {
             return Err(DnsError::BadName);
         }
-        // RFC 1035: длина одной метки не больше 63 октетов.
+        // RFC 1035: single label length must not exceed 63 octets.
         if len > 63 {
             return Err(DnsError::BadName);
         }
-        // RFC 1035: всё имя (включая завершающий нулевой байт корня) не длиннее 255 октетов.
+        // RFC 1035: full wire name (including trailing root zero byte) <= 255 octets.
         total += len + 1;
         if total > 254 {
             return Err(DnsError::BadName);
@@ -147,7 +142,7 @@ pub fn parse_name(buf: &[u8], mut pos: usize) -> Result<(String, usize), DnsErro
     Ok((labels.join("."), pos))
 }
 
-/// Проверка одной метки hostname: только `a-z 0-9 - _`, без дефиса по краям.
+/// Validate a single hostname label: `a-z 0-9 - _`, no leading or trailing hyphen.
 fn is_valid_label(label: &str) -> bool {
     let bytes = label.as_bytes();
     if bytes.is_empty() || bytes.len() > 63 {
@@ -161,7 +156,7 @@ fn is_valid_label(label: &str) -> bool {
         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
 }
 
-/// Разобрать запрос целиком: заголовок и первый question.
+/// Parse a full DNS query: header and first question.
 pub fn parse_query(buf: &[u8]) -> Result<Query, DnsError> {
     let header = parse_header(buf)?;
     if header.qdcount == 0 {
@@ -186,7 +181,7 @@ pub fn parse_query(buf: &[u8]) -> Result<Query, DnsError> {
     })
 }
 
-/// Закодировать доменное имя в формат меток (label, label, 0).
+/// Encode a dot-separated domain name into wire label format.
 fn encode_name(name: &str, out: &mut Vec<u8>) {
     for label in name.split('.') {
         if label.is_empty() {
@@ -198,19 +193,19 @@ fn encode_name(name: &str, out: &mut Vec<u8>) {
     out.push(0);
 }
 
-/// Бит AA (Authoritative Answer) в флагах DNS-заголовка.
+/// AA (Authoritative Answer) flag bit in the DNS header.
 const FLAG_AA: u16 = 0x0400;
 
-/// Собрать ответ с одной A-записью на исходный question.
+/// Build a response with a single A record answering `query`.
 ///
-/// `ttl` — время жизни записи в секундах.
-/// `authoritative` — выставить ли AA-флаг (для локальной зоны = true).
+/// `ttl` is the record lifetime in seconds.
+/// `authoritative` sets the AA bit (true for local-zone answers).
 pub fn build_a_response(query: &Query, ip: Ipv4Addr, ttl: u32, authoritative: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(64);
 
-    // Заголовок: тот же id, QR=1, RD копируем из запроса, RA=1, RCODE=0.
+    // Header: echo id, QR=1, copy RD, RA=1, RCODE=0.
     out.extend_from_slice(&query.header.id.to_be_bytes());
-    let rd = query.header.flags & 0x0100; // бит RD
+    let rd = query.header.flags & 0x0100; // RD bit
     let aa = if authoritative { FLAG_AA } else { 0 };
     let flags: u16 = 0x8000 | aa | rd | 0x0080; // QR=1, [AA], RD, RA=1
     out.extend_from_slice(&flags.to_be_bytes());
@@ -219,12 +214,12 @@ pub fn build_a_response(query: &Query, ip: Ipv4Addr, ttl: u32, authoritative: bo
     out.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT
     out.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT
 
-    // Question — повторяем как есть.
+    // Question — echoed as normalized.
     encode_name(&query.question.name, &mut out);
     out.extend_from_slice(&query.question.qtype.to_be_bytes());
     out.extend_from_slice(&query.question.qclass.to_be_bytes());
 
-    // Answer: имя через compression-указатель на question (offset 12 = 0xC00C).
+    // Answer: compression pointer back to question name at offset 12 (0xC00C).
     out.extend_from_slice(&[0xC0, 0x0C]);
     out.extend_from_slice(&TYPE_A.to_be_bytes());
     out.extend_from_slice(&CLASS_IN.to_be_bytes());
@@ -235,9 +230,9 @@ pub fn build_a_response(query: &Query, ip: Ipv4Addr, ttl: u32, authoritative: bo
     out
 }
 
-/// Собрать ответ-ошибку (без answer-секции) с заданным RCODE.
+/// Build an error/empty response (no answer section) with the given RCODE.
 ///
-/// `authoritative` — выставить ли AA-флаг (для NXDOMAIN локальной зоны = true).
+/// `authoritative` sets the AA bit (true for local-zone NXDOMAIN/NODATA).
 pub fn build_error_response(query: &Query, rcode: u8, authoritative: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(32);
     out.extend_from_slice(&query.header.id.to_be_bytes());
@@ -255,7 +250,7 @@ pub fn build_error_response(query: &Query, rcode: u8, authoritative: bool) -> Ve
     out
 }
 
-/// Собрать ответ-ошибку только с заголовком (`QDCOUNT=0`), если вопрос нельзя или не нужно повторять.
+/// Build a header-only error response (`QDCOUNT=0`) when the question cannot or should not be echoed.
 pub fn build_header_error_response(header: &Header, rcode: u8) -> Vec<u8> {
     let mut out = Vec::with_capacity(12);
     out.extend_from_slice(&header.id.to_be_bytes());
@@ -271,13 +266,13 @@ pub fn build_header_error_response(header: &Header, rcode: u8) -> Vec<u8> {
 
 /// QTYPE OPT (EDNS0, RFC 6891).
 const TYPE_OPT: u16 = 41;
-/// Стандартный лимит UDP-сообщения DNS без EDNS0 (RFC 1035).
+/// Standard DNS UDP payload limit without EDNS0 (RFC 1035).
 pub const MAX_UDP_STANDARD: usize = 512;
-/// Верхняя граница UDP-ответа, которую согласен отдавать сервер.
+/// Upper bound on UDP responses served by nanodns.
 pub const MAX_UDP_EDNS: usize = 4096;
 
-/// Пропустить доменное имя начиная с `pos` (с поддержкой compression-указателей).
-/// Возвращает позицию сразу за именем.
+/// Skip over a domain name starting at `pos` (supporting compression pointers).
+/// Returns the offset immediately after the name.
 fn skip_name(buf: &[u8], mut pos: usize) -> Option<usize> {
     let mut jumped = 0usize;
     loop {
@@ -286,7 +281,7 @@ fn skip_name(buf: &[u8], mut pos: usize) -> Option<usize> {
             return Some(pos + 1);
         }
         if len & 0xC0 == 0xC0 {
-            // Compression-указатель занимает 2 байта и завершает имя.
+            // A compression pointer occupies 2 bytes and terminates the name.
             buf.get(pos + 1)?;
             return Some(pos + 2);
         }
@@ -294,7 +289,7 @@ fn skip_name(buf: &[u8], mut pos: usize) -> Option<usize> {
             return None;
         }
         jumped += len + 1;
-        // RFC 1035: включая завершающий нулевой байт корня, максимум 255 октетов.
+        // RFC 1035: including the trailing root zero byte, max 255 octets.
         if jumped > 254 {
             return None;
         }
@@ -302,8 +297,8 @@ fn skip_name(buf: &[u8], mut pos: usize) -> Option<usize> {
     }
 }
 
-/// Разобрать OPT-запись EDNS0 в секции Additional.
-/// Возвращает `(udp_payload_size, extended_rcode_high_byte)`.
+/// Locate the EDNS0 OPT record in the Additional section.
+/// Returns `(udp_payload_size, extended_rcode_high_byte)`.
 fn find_opt_record(buf: &[u8]) -> Option<(u16, u8)> {
     let header = parse_header(buf).ok()?;
     if header.arcount == 0 {
@@ -348,15 +343,15 @@ fn find_opt_record(buf: &[u8]) -> Option<(u16, u8)> {
     None
 }
 
-/// Определить максимальный размер UDP-ответа для запроса (512 без EDNS0,
-/// иначе payload size из OPT-записи, ограниченный `[512, 4096]`).
+/// Determine the maximum UDP response size for a query (512 without EDNS0,
+/// otherwise the OPT payload size clamped to `[512, 4096]`).
 pub fn udp_response_limit(buf: &[u8]) -> usize {
     find_opt_record(buf)
         .map(|(payload, _)| (payload as usize).clamp(MAX_UDP_STANDARD, MAX_UDP_EDNS))
         .unwrap_or(MAX_UDP_STANDARD)
 }
 
-/// Получить полный RCODE ответа с учётом старших 8 бит из EDNS0 OPT-записи.
+/// Return the full response RCODE including the upper 8 bits from an EDNS0 OPT record.
 pub fn response_rcode(buf: &[u8]) -> Option<u16> {
     let header = parse_header(buf).ok()?;
     let low = header.flags & 0x000F;
@@ -364,7 +359,7 @@ pub fn response_rcode(buf: &[u8]) -> Option<u16> {
     Some((high << 4) | low)
 }
 
-/// Прочитать ровно одно DNS-сообщение с префиксом длины (RFC 1035).
+/// Read a single length-prefixed DNS message over TCP (RFC 1035).
 pub fn read_tcp_frame(reader: &mut impl std::io::Read) -> std::io::Result<Vec<u8>> {
     let mut prefix = [0; 2];
     reader.read_exact(&mut prefix)?;
@@ -380,7 +375,7 @@ pub fn read_tcp_frame(reader: &mut impl std::io::Read) -> std::io::Result<Vec<u8
     Ok(message)
 }
 
-/// Записать DNS-сообщение с 2-байтовым префиксом длины (одним буфером).
+/// Write a DNS message prefixed with its 2-byte big-endian length in one buffer.
 pub fn write_tcp_frame(writer: &mut impl std::io::Write, message: &[u8]) -> std::io::Result<()> {
     let length = u16::try_from(message.len()).map_err(std::io::Error::other)?;
     let mut frame = Vec::with_capacity(2 + message.len());
@@ -393,7 +388,7 @@ pub fn write_tcp_frame(writer: &mut impl std::io::Write, message: &[u8]) -> std:
 mod tests {
     use super::*;
 
-    /// Собрать сырой запрос для теста.
+    /// Build a raw query packet for unit tests.
     fn make_query(name: &str, qtype: u16) -> Vec<u8> {
         let mut q = Vec::new();
         q.extend_from_slice(&0x1234u16.to_be_bytes()); // id
@@ -413,7 +408,7 @@ mod tests {
         let mut buf = Vec::new();
         encode_name("Router.LAN", &mut buf);
         let (name, pos) = parse_name(&buf, 0).unwrap();
-        assert_eq!(name, "router.lan"); // приводится к нижнему регистру
+        assert_eq!(name, "router.lan"); // lowercased
         assert_eq!(pos, buf.len());
     }
 
@@ -435,14 +430,14 @@ mod tests {
 
     #[test]
     fn reject_compression_in_question() {
-        // Имя, начинающееся с compression-указателя 0xC0.
+        // Name starting with compression pointer 0xC0.
         let buf = [0xC0u8, 0x0C];
         assert!(matches!(parse_name(&buf, 0), Err(DnsError::BadName)));
     }
 
     #[test]
     fn reject_too_long_label() {
-        // Метка длиной 64 (> 63) недопустима.
+        // A 64-byte label (> 63) is invalid.
         let mut buf = vec![64u8];
         buf.extend(std::iter::repeat_n(b'a', 64));
         buf.push(0);
@@ -452,7 +447,7 @@ mod tests {
     #[test]
     fn reject_invalid_label_chars() {
         let mut buf = Vec::new();
-        // метка "ab cd" с пробелом — недопустимый символ
+        // Label "ab cd" contains an invalid space character.
         buf.push(5u8);
         buf.extend_from_slice(b"ab cd");
         buf.push(0);
@@ -465,14 +460,14 @@ mod tests {
         let q = parse_query(&raw).unwrap();
         let resp = build_a_response(&q, Ipv4Addr::new(192, 168, 4, 1), 60, true);
 
-        // id сохранён
+        // ID preserved
         assert_eq!(u16::from_be_bytes([resp[0], resp[1]]), 0x1234);
         let flags = u16::from_be_bytes([resp[2], resp[3]]);
         assert_eq!(flags & 0x8000, 0x8000); // QR=1
         assert_eq!(flags & 0x0400, 0x0400); // AA=1 (authoritative)
         // ANCOUNT = 1
         assert_eq!(u16::from_be_bytes([resp[6], resp[7]]), 1);
-        // Последние 4 байта — IP
+        // Last 4 bytes hold the IPv4 address
         let n = resp.len();
         assert_eq!(&resp[n - 4..], &[192, 168, 4, 1]);
     }
@@ -483,7 +478,7 @@ mod tests {
         let q = parse_query(&raw).unwrap();
         let resp = build_a_response(&q, Ipv4Addr::new(1, 2, 3, 4), 60, false);
         let flags = u16::from_be_bytes([resp[2], resp[3]]);
-        assert_eq!(flags & 0x0400, 0); // AA не выставлен
+        assert_eq!(flags & 0x0400, 0); // AA not set
     }
 
     #[test]
@@ -499,8 +494,8 @@ mod tests {
 
     #[test]
     fn max_domain_name_length_counts_root_byte() {
-        // 63 + 1 + 63 + 1 + 63 + 1 + 61 + 1 (root) = 254 (валидно),
-        // + 1 байт = 255 (на проводе 256, невалидно).
+        // 63 + 1 + 63 + 1 + 63 + 1 + 61 + 1 (root) = 255 octets (valid),
+        // + 1 byte = 256 octets on the wire (invalid).
         let build_name = |last_len: usize| {
             let mut buf = Vec::new();
             for _ in 0..3 {
@@ -538,7 +533,7 @@ mod tests {
         assert_eq!(udp_response_limit(&with_opt(256)), 512);
         assert_eq!(udp_response_limit(&with_opt(8192)), 4096);
 
-        // Битый ARCOUNT=1 без записи должен безопасно вернуть 512.
+        // Malformed ARCOUNT=1 without an OPT record safely falls back to 512.
         let mut broken = make_query("example.com", TYPE_A);
         broken[10..12].copy_from_slice(&1u16.to_be_bytes());
         assert_eq!(udp_response_limit(&broken), 512);
